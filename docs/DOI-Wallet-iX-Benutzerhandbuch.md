@@ -1,6 +1,6 @@
 # DOI-Wallet-iX – Benutzerhandbuch
 
-**Version 0.9.9 (Beta)**
+**Version 0.9.11 (Beta)**
 
 Multi-Chain Desktop Wallet für DOI, TRX, USDT, ETH und wDOI mit XT.com
 Exchange-Integration, Multi-Wallet-Tabs, Transaktions-Notizen, Tageslimit und
@@ -151,6 +151,8 @@ Beim Senden werden automatisch folgende Prüfungen durchgeführt:
   Netzwerke (z. B. versehentlich eingefügte Bitcoin-Adressen) werden
   abgelehnt. Das schützt vor unwiederbringlichem Geldverlust.
 - **Saldo-Prüfung:** Prüft, ob genügend Guthaben vorhanden ist.
+- **Vollständige Adresse (seit v0.9.11):** Bestätigung und Undo-Timer zeigen
+  die ganze Empfängeradresse in Viererblöcken. Bitte vollständig vergleichen.
 - **Tageslimit:** Warnung, falls das EUR-Tageslimit überschritten wird.
   Seit v0.9.7 wird das Limit nur noch durch tatsächlich erfolgreiche
   Transaktionen verbraucht – abgebrochene oder fehlgeschlagene Sendungen
@@ -256,6 +258,10 @@ fehlgeschlagen, meldet das Ergebnisfenster „unvollständig".
 Integrierter DOI/USDT-Handel über XT.com. Orderbuch, Kauf/Verkauf,
 Exchange-Guthaben, Marktdaten. API-Key unter Einstellungen eintragen.
 
+Seit v0.9.11 zeigt das Wallet jede Order vor dem Absenden mit Menge, Preis und
+Gesamtwert an und verlangt das Wallet-Passwort. Market-Käufe sind nicht
+möglich, bitte eine Limit-Order verwenden.
+
 **Empfehlung:** Erstellen Sie den XT.com-API-Key ohne Auszahlungs-Berechtigung
 (Withdrawal) und mit IP-Whitelist – das Wallet benötigt nur Trading-Rechte.
 
@@ -285,7 +291,8 @@ mit dem Programm ausgeliefert und sollte nicht weitergegeben werden.
 Legen Sie ein tägliches Sendelimit fest. Bei Überschreitung erscheint eine
 Warnung mit dem heutigen Gesamtbetrag. Sie können trotzdem senden, müssen
 aber ausdrücklich bestätigen. Wert 0 = kein Limit. Nur erfolgreich gesendete
-Transaktionen zählen gegen das Limit.
+Transaktionen zählen gegen das Limit. Ist der DOI-Kurs nicht geladen, warnt das
+Wallet, weil es den Wert nicht berechnen kann (seit v0.9.11).
 
 **Undo-Timer (Sekunden):**
 Wählen Sie 10, 30 oder 60 Sekunden. Nach dem Bestätigen einer Transaktion
@@ -352,6 +359,37 @@ durch echte Entschlüsselung der Wallet-Datei verifiziert (seit v0.9.7).
 ---
 
 ## 13. Changelog
+
+### v0.9.11 – Sicherheit beim Senden und Handeln
+
+- **SICHERHEIT:** Bestätigung und Undo-Timer zeigen die vollständige
+  Empfängeradresse, vorher nur Anfang und Ende.
+- **SICHERHEIT:** Orders an XT.com gehen erst nach Anzeige aller Angaben und
+  Eingabe des Wallet-Passworts hinaus, vorher sofort.
+- **FIX Tageslimit:** Ohne geladenen DOI-Kurs wurde jeder Betrag mit 0 EUR
+  gerechnet. Jetzt erscheint eine Warnung.
+- Order-Mengen und -Preise müssen größer als 0 sein, Market-Käufe werden mit
+  einem klaren Hinweis abgelehnt.
+- Neue Regressionstests (`tests/test_v0911.py`, 8 Tests).
+
+### v0.9.10 – Transaktionsliste repariert
+
+- **FIX Transaktionsliste (kritisch):** Eine hängende wDOI-Abfrage hielt alle
+  Währungen auf, die Liste blieb leer. Jede Währung erscheint jetzt, sobald sie
+  geladen ist, DOI zuerst. Vorhandene Einträge bleiben beim Aktualisieren stehen.
+- ETH- und wDOI-Buchungen kommen von Routescan statt Blockscout. Der Dienst
+  sieht dabei die Ethereum-Adresse des Wallets.
+- **FIX Einstellungen:** Die EXE speichert `config/config.yaml` neben der EXE.
+  Vorher gingen API-Keys beim Beenden verloren.
+- **FIX Wallet-Dateien:** Neu erstellte und wiederhergestellte Wallets bekommen
+  einen freien Dateinamen und überschreiben keine vorhandene Datei.
+- **FIX Senden (DOI):** Vom Netzwerk abgelehnte Transaktionen werden als Fehler
+  gemeldet, nicht mehr als gesendet.
+- FIX USDT-Beträge bis 0,1 USDT (viel zu hoch angezeigt) und Status
+  „Unbestätigt" bei bestätigten USDT-Transaktionen.
+- Nach einem Abbruch verbindet sich das Wallet selbst wieder mit ElectrumX.
+- Schaltfläche „Weitere anzeigen" bei mehr als 50 Einträgen.
+- Neue Regressionstests (`tests/test_history.py`, 19 Tests).
 
 ### v0.9.9 – Adresssuche repariert
 

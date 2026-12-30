@@ -113,7 +113,7 @@ def tx_to_row(tx: dict, wallet_name: str, notes: Optional[dict] = None) -> dict:
         "Von": str(tx.get("from", "") or ""),
         "An": str(tx.get("to", "") or ""),
         "Block": block,
-        "Status": "Bestaetigt" if block > 0 else "Unbestaetigt",
+        "Status": "Bestaetigt" if block > 0 or tx.get("confirmed") else "Unbestaetigt",
         "TX-Hash": tx_hash,
         "Notiz": note,
     }

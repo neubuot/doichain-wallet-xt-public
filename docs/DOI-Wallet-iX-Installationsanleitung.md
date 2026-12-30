@@ -1,6 +1,6 @@
 # DOI-Wallet-iX – Installationsanleitung
 
-**Version 0.9.9 (Beta)**
+**Version 0.9.11 (Beta)**
 
 Schritt für Schritt für Einsteiger
 
@@ -21,6 +21,18 @@ empfangen und versenden:
 | USDT (Tether) | Ein Stablecoin, der an den US-Dollar gekoppelt ist |
 | ETH (Ethereum) | Die zweitgrößte Kryptowährung der Welt |
 | wDOI (Wrapped DOI) | DOI als Token auf der Ethereum-Blockchain |
+
+**Neu in v0.9.11:**
+
+- Vor dem Senden wird die vollständige Empfängeradresse angezeigt
+- Börsen-Orders brauchen eine Bestätigung mit dem Wallet-Passwort
+- Warnung, wenn das Tageslimit mangels Kurs nicht geprüft werden kann
+
+**Neu in v0.9.10:**
+
+- Transaktionsliste repariert: Jede Währung erscheint, sobald sie geladen ist
+- Einstellungen und API-Keys bleiben nach dem Beenden erhalten
+- Neue und wiederhergestellte Wallets überschreiben keine vorhandene Datei
 
 **Neu in v0.9.9:**
 
