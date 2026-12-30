@@ -122,8 +122,9 @@ if (Test-Path $exePath) {
     }
 
     Write-Host "  ============================================" -ForegroundColor Green
-    Write-Host "   Für Distribution: den Ordner 'dist' als" -ForegroundColor Gray
-    Write-Host "   ZIP verpacken und weitergeben." -ForegroundColor Gray
+    Write-Host "   Weitergabe: ZIP mit dem Befehl aus BUILD.md packen." -ForegroundColor Gray
+    Write-Host "   Nie den ganzen Ordner 'dist' packen, dort können" -ForegroundColor Yellow
+    Write-Host "   Wallet-Dateien und API-Keys liegen." -ForegroundColor Yellow
     Write-Host "  ============================================" -ForegroundColor Green
 } else {
     Write-Host "  ============================================" -ForegroundColor Red
