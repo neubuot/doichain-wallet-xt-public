@@ -81,7 +81,7 @@ empfangen und versenden:
 
 ### 1. ZIP-Datei entpacken
 
-Klicken Sie mit der rechten Maustaste auf `DOI-Wallet-iX-v0.9.7-win64.zip`.
+Klicken Sie mit der rechten Maustaste auf die heruntergeladene ZIP-Datei.
 Wählen Sie „Alle extrahieren…" und wählen Sie einen Zielordner (z. B.
 Desktop).
 
@@ -192,8 +192,17 @@ Sekunden – das ist beabsichtigt und schützt vor Angriffen.
 
 ## Deinstallation
 
-Einfach den Ordner löschen. Wallet-Dateien (`wallet-1.dat`, etc.) bleiben
-erhalten.
+> ⚠️ **ACHTUNG:** Ihre Wallet-Dateien (`wallet-1.dat` usw.) liegen normalerweise
+> im selben Ordner wie das Programm. Wer den Ordner löscht, löscht auch sie.
+> Ohne Seed-Phrase ist das Guthaben dann verloren.
+
+1. Wallet über „Beenden“ schließen.
+2. Prüfen, ob die Seed-Phrase (24 Wörter) jedes Wallets auf Papier vorliegt,
+   dazu die BIP-39-Passphrase, falls Sie eine verwenden.
+3. Alle `.dat`-Dateien an einen sicheren Ort kopieren, bei Bedarf auch
+   `tx_notes.json` mit Ihren Transaktions-Notizen.
+4. Erst danach den Ordner löschen. Er kann in `config/config.yaml` Ihre
+   API-Keys enthalten, leeren Sie deshalb auch den Papierkorb.
 
 ---
 
