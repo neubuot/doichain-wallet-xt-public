@@ -44,8 +44,16 @@ pip install pyinstaller -q
 
 REM -- Schritt 4: Bereinigen --
 echo  [4/5] Cache bereinigen...
-if exist "build" rmdir /s /q "build"
-if exist "dist" rmdir /s /q "dist"
+if exist "build\wallet_gui" rmdir /s /q "build\wallet_gui"
+REM WICHTIG: Nie den ganzen Ordner "dist" loeschen - dort koennen Wallet-Dateien
+REM (wallet-*.dat) und die eigene config.yaml liegen. Nur die alte EXE entfernen.
+if exist "dist\DOI-Wallet-iX.exe" del /f /q "dist\DOI-Wallet-iX.exe"
+if exist "dist\DOI-Wallet-iX.exe" (
+    echo  [FEHLER] dist\DOI-Wallet-iX.exe laesst sich nicht ersetzen.
+    echo  Laeuft das Wallet noch? Bitte schliessen und neu starten.
+    pause
+    exit /b 1
+)
 
 REM -- Schritt 5: Build --
 echo  [5/5] EXE erstellen (2-5 Minuten)...
