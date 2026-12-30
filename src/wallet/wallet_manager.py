@@ -751,6 +751,9 @@ class WalletManager:
                 self.save_state()
             except Exception as e:
                 logger.warning(f"State-Persistenz nach DOI-Send fehlgeschlagen: {e}")
+            # Ablehnung durch das Netz darf nicht wie ein Erfolg aussehen
+            if result.get("status") == "error":
+                raise RuntimeError(result["message"])
             return result
 
         elif chain == "TRX":

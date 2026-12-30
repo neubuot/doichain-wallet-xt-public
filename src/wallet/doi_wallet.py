@@ -87,6 +87,7 @@ class DoiWallet:
         self._deep_scan_pending: bool = False         # naechste Discovery mit DEEP_GAP_LIMIT
         self._max_used: dict[int, Optional[int]] = {0: None, 1: None}  # je Kette
         self._watch: set[str] = set()                 # Adressen, die bei Saldo/UTXO/History abgefragt werden
+        self._discovered: bool = False                # vollstaendige Discovery gelaufen
         self._receive_floor = 0                       # in dieser Sitzung bereits ausgegebene Indizes
         self._change_floor = 0
 
@@ -233,12 +234,23 @@ class DoiWallet:
             self.electrum = None
 
     def _ensure_connected(self):
-        """Stellt sicher, dass eine Verbindung besteht."""
-        if not self.electrum or not self.electrum.is_connected:
+        """
+        Stellt sicher, dass eine Verbindung besteht, und verbindet nach einem
+        Abbruch (Standby, Netzwechsel) neu. Vorher blieb das Wallet bis zum
+        Neustart getrennt. War die Adresssuche noch nicht vollstaendig, wird
+        sie nach dem Wiederverbinden nachgeholt.
+        """
+        if not self.electrum:
             raise ConnectionError(
                 "Nicht mit ElectrumX verbunden. "
                 "Zuerst wallet.connect() aufrufen."
             )
+        if self.electrum.is_connected:
+            return
+        if not self.electrum.connect():
+            raise ConnectionError("Kein ElectrumX-Server erreichbar.")
+        if not self._discovered:
+            self.discover_addresses()
 
     def _query_history_with_retry(self, address: str):
         """
@@ -363,7 +375,10 @@ class DoiWallet:
             # behalten wir den vorherigen Stand, statt einen zu kleinen Index
             # zu schreiben (der eine bereits benutzte Change-Adresse erneut
             # ausspucken würde).
-            self._max_used[change_flag] = max_used
+            if completed or max_used is not None:
+                previous = self._max_used.get(change_flag)
+                self._max_used[change_flag] = (
+                    max_used if completed or previous is None else max(previous, max_used))
             if completed:
                 # v0.9.9: naechster freier Index = letzter benutzter + 1. Alle
                 # Indizes darueber wurden soeben als leer verifiziert (min_scan
@@ -382,7 +397,10 @@ class DoiWallet:
                 else:
                     self._change_index = max(self._change_index, bumped)
 
-        self._deep_scan_pending = False
+        # Abgebrochene Suche: Tiefensuche beim naechsten Mal nachholen
+        if diag["receive"]["completed"] and diag["change"]["completed"]:
+            self._deep_scan_pending = False
+            self._discovered = True
         self._rebuild_watch()
         diag["known_addresses_total"] = len(self._known_addresses)
         diag["watched_addresses"] = len(self._watch)
@@ -400,7 +418,7 @@ class DoiWallet:
         Historie werden nicht bei jedem Refresh erneut abgefragt.
         """
         watch = set()
-        for addr, kp in self._known_addresses.items():
+        for addr, kp in list(self._known_addresses.items()):
             chain = int(kp.get("change", 0))
             idx = int(kp.get("index", 0))
             mu = self._max_used.get(chain)
@@ -415,7 +433,8 @@ class DoiWallet:
         """Adressen fuer Netzwerkabfragen (siehe _rebuild_watch)."""
         if not self._watch:
             return list(self._known_addresses)
-        return [a for a in self._known_addresses if a in self._watch]
+        # Kopie: andere Threads koennen waehrenddessen Adressen registrieren
+        return [a for a in list(self._known_addresses) if a in self._watch]
 
     # ========================================================
     # Saldo & UTXOs
@@ -678,10 +697,25 @@ class DoiWallet:
             result["txid"] = txid
             result["status"] = "broadcast"
             result["message"] = f"Transaktion gesendet: {txid}"
+        except ConnectionError as e:
+            raise ConnectionError(
+                f"Verbindung beim Senden verloren. Die Transaktion {tx.txid} kann "
+                f"trotzdem angekommen sein. Bitte erst die Transaktionsliste prüfen, "
+                f"nicht erneut senden."
+            ) from e
         except RuntimeError as e:
-            result["status"] = "error"
-            result["message"] = f"Broadcast fehlgeschlagen: {e}"
-            return result
+            # Nach einem Abbruch sendet der Client dieselbe Transaktion erneut.
+            # "Bereits bekannt" heisst dann: der erste Versuch kam an.
+            text = str(e).lower()
+            if any(s in text for s in ("txn-already", "already in mempool",
+                                       "already in block chain", "already in utxo")):
+                result["txid"] = tx.txid
+                result["status"] = "broadcast"
+                result["message"] = f"Transaktion gesendet: {tx.txid}"
+            else:
+                result["status"] = "error"
+                result["message"] = f"Broadcast fehlgeschlagen: {e}"
+                return result
 
         # ──────────────────────────────────────────
         # Nach erfolgreichem Broadcast:

@@ -599,231 +599,104 @@ class EthWallet:
             return None
 
     # ──────────────────────────────────────
-    # Transaktions-History (via RPC Event Logs)
+    # Transaktions-History (Routescan, Etherscan-kompatibel, ohne API-Key)
     # ──────────────────────────────────────
+    #
+    # Blockscout weist Programme per Bot-Pruefung ab (HTTP 403), Etherscan V1
+    # ist abgeschaltet, und freie RPC-Knoten liefern Event-Logs nur fuer
+    # wenige Bloecke. Der fruehere RPC-Notbehelf lief deshalb minutenlang
+    # ergebnislos und hielt die gesamte Transaktionsliste auf.
 
-    def get_eth_history(self, address: str = None, limit: int = 20) -> List[Dict]:
+    HISTORY_PAGE_SIZE = 1000
+    HISTORY_MAX_PAGES = 10
+    HISTORY_TIMEOUT = (5, 15)  # Verbindungsaufbau, Antwort (Sekunden)
+
+    def _account_history(self, action: str, address: str, limit: Optional[int],
+                         **extra) -> List[Dict]:
         """
-        Ruft ETH-Transaktionshistory über RPC ab.
-        Scannt die letzten Blöcke nach normalen ETH-Transaktionen.
+        Laedt Konto-Eintraege seitenweise (neueste zuerst).
 
-        Hinweis: Normale ETH-Transfers sind nicht über Event Logs abrufbar.
-        Wir nutzen einen Fallback über die letzten Blöcke oder geben [] zurück,
-        da kostenlose RPCs keine Volltextsuche nach ETH-Transfers unterstützen.
+        Raises:
+            ConnectionError: Abruf fehlgeschlagen. Ein Fehler darf nie wie
+                "keine Transaktionen" aussehen.
         """
-        # ETH-Transfers sind keine Events und können nicht über getLogs gefunden werden.
-        # Ohne Etherscan API-Key gibt es keinen zuverlässigen Weg.
-        # Wir geben eine leere Liste zurück – der Benutzer kann Etherscan manuell prüfen.
-        logger.info("ETH-History: Nicht über kostenlose RPCs verfügbar (nutze Etherscan Explorer)")
-        return []
+        import requests
 
-    # Blockscout liefert ca. 50 Transfers je Seite; Deckel fuer "alle"
-    WDOI_HISTORY_MAX_PAGES = 100
+        url = (f"https://api.routescan.io/v2/network/mainnet/evm/"
+               f"{self.network['chain_id']}/etherscan/api")
+        page_size = self.HISTORY_PAGE_SIZE if limit is None else min(limit, self.HISTORY_PAGE_SIZE)
+        items: List[Dict] = []
+        for page in range(1, self.HISTORY_MAX_PAGES + 1):
+            params = {"module": "account", "action": action, "address": address,
+                      "page": page, "offset": page_size, "sort": "desc", **extra}
+            try:
+                resp = requests.get(url, params=params, timeout=self.HISTORY_TIMEOUT,
+                                    headers={"User-Agent": "DOI-Wallet-iX"})
+                resp.raise_for_status()
+                data = resp.json()
+            except (requests.exceptions.RequestException, ValueError) as e:
+                raise ConnectionError(f"Ethereum-History nicht abrufbar: {e}") from e
 
-    def get_wdoi_history(self, address: str = None, limit: Optional[int] = 20) -> List[Dict]:
+            rows = data.get("result") if isinstance(data, dict) else None
+            if not isinstance(rows, list):
+                raise ConnectionError(f"Ethereum-History nicht abrufbar: {str(rows)[:120]}")
+            items.extend(rows)
+            if len(rows) < page_size or (limit is not None and len(items) >= limit):
+                return items if limit is None else items[:limit]
+        # Nur bei limit=None erreichbar: Teilliste nicht als vollstaendig ausgeben
+        raise ConnectionError(f"Ethereum-History hat mehr als {len(items)} Eintraege")
+
+    def get_eth_history(self, address: str = None, limit: Optional[int] = 20) -> List[Dict]:
         """
-        Ruft wDOI (ERC-20) Transfer-History ab.
-        Primaer: Blockscout Token-Transfer API (seitenweise, v0.9.8:
-        limit=None laedt alle Seiten bis WDOI_HISTORY_MAX_PAGES).
-        Fallback: RPC Event Logs.
+        ETH-Transaktionen (Transfers und eigene Gebuehren), neueste zuerst.
+
+        Ausgaenge enthalten die Gebuehr. Transaktionen ohne ETH-Betrag (z.B.
+        wDOI-Transfers) erscheinen mit note="gas". limit=None laedt alles.
         """
         addr = address or self._address
         if not addr:
             return []
 
-        contract_addr_str = self.network.get("wdoi_contract")
-        if not contract_addr_str:
+        result = []
+        for tx in self._account_history("txlist", addr, limit):
+            # Fehlgeschlagene Transaktion: Betrag nicht uebertragen, Gebuehr faellig
+            failed = str(tx.get("isError", "0")) == "1"
+            value_wei = 0 if failed else int(tx.get("value") or 0)
+            fee_wei = int(tx.get("gasUsed") or 0) * int(tx.get("gasPrice") or 0)
+            from_us = (tx.get("from") or "").lower() == addr.lower()
+            total_wei = value_wei + fee_wei if from_us else value_wei
+            if total_wei <= 0:
+                continue
+            entry = {
+                "hash": tx.get("hash", ""),
+                "from": tx.get("from") or "",
+                "to": tx.get("to") or "",
+                "value": total_wei / 1e18,
+                "symbol": "ETH",
+                "timestamp": int(tx.get("timeStamp") or 0),
+                "direction": "sent" if from_us else "received",
+                "block": int(tx.get("blockNumber") or 0),
+            }
+            if from_us and value_wei == 0:
+                entry["note"] = "gas"
+            result.append(entry)
+        return result
+
+    def get_wdoi_history(self, address: str = None, limit: Optional[int] = 20) -> List[Dict]:
+        """wDOI-Transfers (ERC-20), neueste zuerst. limit=None laedt alles."""
+        addr = address or self._address
+        contract = self.network.get("wdoi_contract")
+        if not addr or not contract:
             return []
 
         decimals = self.network.get("wdoi_decimals", 18)
-
-        # -- Methode 1: Blockscout Token-Transfer API --
-        try:
-            import requests
-            addr_lower = addr.lower()
-            contract_lower = contract_addr_str.lower()
-            url = f"https://eth.blockscout.com/api/v2/addresses/{addr_lower}/token-transfers"
-            base_params = {"token": contract_lower, "type": "ERC-20"}
-
-            logger.debug(f"wDOI-History: Blockscout -> {url}")
-            items: List[Dict] = []
-            next_params: Optional[Dict] = None
-            last_status = None
-            max_pages = self.WDOI_HISTORY_MAX_PAGES if limit is None else 1 + (limit // 50)
-            for _ in range(max_pages):
-                params = dict(base_params)
-                if next_params:
-                    params.update(next_params)
-                resp = requests.get(url, params=params, timeout=15)
-                last_status = resp.status_code
-                if resp.status_code != 200:
-                    break
-                data = resp.json()
-                page = data.get("items", [])
-                items.extend(page)
-                next_params = data.get("next_page_params")
-                if not page or not next_params:
-                    break
-                if limit is not None and len(items) >= limit:
-                    break
-            logger.debug(f"wDOI-History: Blockscout lieferte {len(items)} Transfers")
-
-            if last_status == 200:
-                result = []
-                for item in (items if limit is None else items[:limit]):
-                    try:
-                        from_addr = item.get("from", {}).get("hash", "")
-                        to_addr = item.get("to", {}).get("hash", "")
-
-                        total = item.get("total", {})
-                        if isinstance(total, dict):
-                            raw_value = int(total.get("value", "0"))
-                        else:
-                            raw_value = int(total) if total else 0
-                        value = raw_value / 10 ** decimals
-
-                        direction = "received" if to_addr.lower() == addr_lower else "sent"
-                        tx_hash = item.get("tx_hash", "")
-
-                        timestamp = 0
-                        ts_str = item.get("timestamp", "")
-                        if ts_str:
-                            try:
-                                from datetime import datetime, timezone
-                                dt = datetime.fromisoformat(ts_str.replace("Z", "+00:00"))
-                                timestamp = int(dt.timestamp())
-                            except Exception:
-                                pass
-
-                        block_num = item.get("block_number", 0)
-
-                        result.append({
-                            "hash": tx_hash,
-                            "from": from_addr,
-                            "to": to_addr,
-                            "value": value,
-                            "symbol": "wDOI",
-                            "timestamp": timestamp,
-                            "direction": direction,
-                            "block": block_num,
-                        })
-                    except Exception as e:
-                        logger.debug(f"wDOI-History: Transfer-Parse-Fehler: {e}")
-                        continue
-
-                if result:
-                    logger.info(f"wDOI-History: {len(result)} Transfers (Blockscout)")
-                    return result
-
-            logger.debug(f"wDOI-History: Blockscout Status {last_status}")
-        except Exception as e:
-            logger.debug(f"wDOI-History: Blockscout fehlgeschlagen: {e}")
-
-        # -- Methode 2: Fallback RPC Event Logs --
-        try:
-            from web3 import Web3
-
-            transfer_abi = {
-                "anonymous": False,
-                "inputs": [
-                    {"indexed": True, "name": "from", "type": "address"},
-                    {"indexed": True, "name": "to", "type": "address"},
-                    {"indexed": False, "name": "value", "type": "uint256"},
-                ],
-                "name": "Transfer",
-                "type": "event",
-            }
-
-            rpc_configs = [
-                (self._w3, 5000, 40),
-                (None, 10000, 20),
-            ]
-
-            addr_cs = Web3.to_checksum_address(addr)
-            contract_cs = Web3.to_checksum_address(contract_addr_str)
-
-            for w3_instance, chunk_size, max_chunks in rpc_configs:
-                if w3_instance is None:
-                    try:
-                        w3_instance = Web3(Web3.HTTPProvider(
-                            "https://1rpc.io/eth",
-                            request_kwargs={"timeout": 15}
-                        ))
-                        if not w3_instance.is_connected():
-                            continue
-                    except Exception:
-                        continue
-
-                try:
-                    contract = w3_instance.eth.contract(
-                        address=contract_cs, abi=[transfer_abi]
-                    )
-                    latest = w3_instance.eth.block_number
-                    all_events = []
-
-                    for i in range(max_chunks):
-                        to_block = latest - (i * chunk_size)
-                        from_block = max(0, to_block - chunk_size + 1)
-                        if to_block < 0:
-                            break
-
-                        try:
-                            received = contract.events.Transfer.get_logs(
-                                from_block=from_block, to_block=to_block,
-                                argument_filters={"to": addr_cs},
-                            )
-                            for evt in received:
-                                all_events.append((evt, "received"))
-                        except Exception:
-                            pass
-
-                        try:
-                            sent = contract.events.Transfer.get_logs(
-                                from_block=from_block, to_block=to_block,
-                                argument_filters={"from": addr_cs},
-                            )
-                            for evt in sent:
-                                all_events.append((evt, "sent"))
-                        except Exception:
-                            pass
-
-                        if len(all_events) >= limit:
-                            break
-
-                    if all_events:
-                        all_events.sort(key=lambda x: x[0]["blockNumber"], reverse=True)
-                        result = []
-                        for evt, direction in all_events[:limit]:
-                            value = evt["args"]["value"] / 10 ** decimals
-                            tx_hash = evt["transactionHash"].hex()
-                            block_num = evt["blockNumber"]
-
-                            try:
-                                block_info = w3_instance.eth.get_block(block_num)
-                                timestamp = block_info["timestamp"]
-                            except Exception:
-                                timestamp = 0
-
-                            result.append({
-                                "hash": tx_hash,
-                                "from": evt["args"]["from"],
-                                "to": evt["args"]["to"],
-                                "value": value,
-                                "symbol": "wDOI",
-                                "timestamp": timestamp,
-                                "direction": direction,
-                                "block": block_num,
-                            })
-
-                        logger.info(f"wDOI-History: {len(result)} Transfers (RPC Fallback)")
-                        return result
-
-                except Exception as e:
-                    logger.debug(f"wDOI-History: RPC fehlgeschlagen: {e}")
-                    continue
-
-            return []
-
-        except Exception as e:
-            logger.error(f"wDOI-History Fehler: {e}")
-            return []
+        return [{
+            "hash": tx.get("hash", ""),
+            "from": tx.get("from") or "",
+            "to": tx.get("to") or "",
+            "value": int(tx.get("value") or 0) / 10 ** decimals,
+            "symbol": "wDOI",
+            "timestamp": int(tx.get("timeStamp") or 0),
+            "direction": "received" if (tx.get("to") or "").lower() == addr.lower() else "sent",
+            "block": int(tx.get("blockNumber") or 0),
+        } for tx in self._account_history("tokentx", addr, limit, contractaddress=contract)]

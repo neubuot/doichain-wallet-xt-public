@@ -1,6 +1,6 @@
 # DOI-Wallet-iX – Installationsanleitung
 
-**Version 0.9.9 (Beta)**
+**Version 0.9.11 (Beta)**
 
 Schritt für Schritt für Einsteiger
 
@@ -21,6 +21,18 @@ empfangen und versenden:
 | USDT (Tether) | Ein Stablecoin, der an den US-Dollar gekoppelt ist |
 | ETH (Ethereum) | Die zweitgrößte Kryptowährung der Welt |
 | wDOI (Wrapped DOI) | DOI als Token auf der Ethereum-Blockchain |
+
+**Neu in v0.9.11:**
+
+- Vor dem Senden wird die vollständige Empfängeradresse angezeigt
+- Börsen-Orders brauchen eine Bestätigung mit dem Wallet-Passwort
+- Warnung, wenn das Tageslimit mangels Kurs nicht geprüft werden kann
+
+**Neu in v0.9.10:**
+
+- Transaktionsliste repariert: Jede Währung erscheint, sobald sie geladen ist
+- Einstellungen und API-Keys bleiben nach dem Beenden erhalten
+- Neue und wiederhergestellte Wallets überschreiben keine vorhandene Datei
 
 **Neu in v0.9.9:**
 
@@ -69,7 +81,7 @@ empfangen und versenden:
 
 ### 1. ZIP-Datei entpacken
 
-Klicken Sie mit der rechten Maustaste auf `DOI-Wallet-iX-v0.9.7-win64.zip`.
+Klicken Sie mit der rechten Maustaste auf die heruntergeladene ZIP-Datei.
 Wählen Sie „Alle extrahieren…" und wählen Sie einen Zielordner (z. B.
 Desktop).
 
@@ -180,8 +192,17 @@ Sekunden – das ist beabsichtigt und schützt vor Angriffen.
 
 ## Deinstallation
 
-Einfach den Ordner löschen. Wallet-Dateien (`wallet-1.dat`, etc.) bleiben
-erhalten.
+> ⚠️ **ACHTUNG:** Ihre Wallet-Dateien (`wallet-1.dat` usw.) liegen normalerweise
+> im selben Ordner wie das Programm. Wer den Ordner löscht, löscht auch sie.
+> Ohne Seed-Phrase ist das Guthaben dann verloren.
+
+1. Wallet über „Beenden“ schließen.
+2. Prüfen, ob die Seed-Phrase (24 Wörter) jedes Wallets auf Papier vorliegt,
+   dazu die BIP-39-Passphrase, falls Sie eine verwenden.
+3. Alle `.dat`-Dateien an einen sicheren Ort kopieren, bei Bedarf auch
+   `tx_notes.json` mit Ihren Transaktions-Notizen.
+4. Erst danach den Ordner löschen. Er kann in `config/config.yaml` Ihre
+   API-Keys enthalten, leeren Sie deshalb auch den Papierkorb.
 
 ---
 

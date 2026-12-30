@@ -85,8 +85,18 @@ Write-Host "        PyInstaller bereit" -ForegroundColor Green
 Write-Host "  [4/5] Cache bereinigen..." -ForegroundColor Yellow
 Get-ChildItem -Path . -Recurse -Directory -Filter "__pycache__" -ErrorAction SilentlyContinue |
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-if (Test-Path "build") { Remove-Item -Path "build" -Recurse -Force }
-if (Test-Path "dist")  { Remove-Item -Path "dist"  -Recurse -Force }
+if (Test-Path "build\wallet_gui") { Remove-Item -Path "build\wallet_gui" -Recurse -Force }
+# WICHTIG: Nie den ganzen Ordner "dist" loeschen - dort koennen Wallet-Dateien
+# (wallet-*.dat) und die eigene config.yaml liegen. Nur die alte EXE entfernen.
+if (Test-Path "dist\DOI-Wallet-iX.exe") {
+    try {
+        Remove-Item -Path "dist\DOI-Wallet-iX.exe" -Force
+    } catch {
+        Write-Host "  [FEHLER] dist\DOI-Wallet-iX.exe lässt sich nicht ersetzen." -ForegroundColor Red
+        Write-Host "  Läuft das Wallet noch? Bitte schließen und neu starten." -ForegroundColor Red
+        exit 1
+    }
+}
 Write-Host "        Bereinigt" -ForegroundColor Green
 
 # ── Schritt 5: EXE bauen ──
@@ -122,8 +132,9 @@ if (Test-Path $exePath) {
     }
 
     Write-Host "  ============================================" -ForegroundColor Green
-    Write-Host "   Für Distribution: den Ordner 'dist' als" -ForegroundColor Gray
-    Write-Host "   ZIP verpacken und weitergeben." -ForegroundColor Gray
+    Write-Host "   Weitergabe: ZIP mit dem Befehl aus BUILD.md packen." -ForegroundColor Gray
+    Write-Host "   Nie den ganzen Ordner 'dist' packen, dort können" -ForegroundColor Yellow
+    Write-Host "   Wallet-Dateien und API-Keys liegen." -ForegroundColor Yellow
     Write-Host "  ============================================" -ForegroundColor Green
 } else {
     Write-Host "  ============================================" -ForegroundColor Red

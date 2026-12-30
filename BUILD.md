@@ -54,18 +54,27 @@ pyinstaller wallet_gui.spec --clean --noconfirm
 
 ## Distribution (ZIP für IT-Muffel)
 
-Nach erfolgreichem Build:
+**Nie den Ordner `dist` als Ganzes packen.** Wird das Wallet dort gestartet,
+legt es in `dist` Wallet-Dateien (`wallet-1.dat` usw.) und in
+`dist\config\config.yaml` die eigenen API-Keys ab. Beides käme sonst mit in
+die ZIP-Datei.
+
+Der folgende Befehl kopiert nur EXE, Konfigurations-Vorlage und Handbücher in
+einen neuen, leeren Ordner und packt diesen. Vorher die Version anpassen:
 
 ```powershell
-# ZIP erstellen
-Compress-Archive -Path "dist\DOI-Wallet-iX.exe" -DestinationPath "DOI-Wallet-iX-v0.9.1.1-win64.zip"
-```
+$version = "0.9.11"
+$paket = Join-Path $env:TEMP "DOI-Wallet-iX-$(New-Guid)"
+New-Item -ItemType Directory "$paket\config" | Out-Null
+Copy-Item "dist\DOI-Wallet-iX.exe" $paket
+Copy-Item "config\config.example.yaml" "$paket\config"
+foreach ($name in "Schnellstart", "Benutzerhandbuch", "Installationsanleitung") {
+    Copy-Item "DOI-Wallet-iX-$name.pdf", "docs\DOI-Wallet-iX-$name.md" $paket
+}
+Compress-Archive -Path "$paket\*" -DestinationPath "DOI-Wallet-iX-v$version-win64.zip"
 
-Falls config.yaml benötigt wird:
-```powershell
-# Mit Config
-Copy-Item "config" "dist\" -Recurse
-Compress-Archive -Path "dist\*" -DestinationPath "DOI-Wallet-iX-v0.9.1.1-win64.zip"
+# Vor der Weitergabe prüfen: genau diese acht Dateien, keine .dat, keine config.yaml
+Get-ChildItem $paket -Recurse -File | Select-Object Name, Length
 ```
 
 Der Empfänger muss nur die ZIP entpacken und die EXE starten – kein Python nötig!
@@ -77,7 +86,7 @@ Der Empfänger muss nur die ZIP entpacken und die EXE starten – kein Python n�
 dist/
 ├── DOI-Wallet-iX.exe     ← Hauptprogramm (alles in einer Datei!)
 └── config/
-    └── config.yaml        ← Optional: API-Keys, RPC-URLs
+    └── config.example.yaml  ← Vorlage für API-Keys, RPC-URLs
 ```
 
 

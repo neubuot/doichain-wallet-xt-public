@@ -9,7 +9,7 @@ Das Passwort wird am Terminal verdeckt abgefragt und nur lokal fuer die
 Entschluesselung benutzt. Nichts wird uebertragen.
 
 Aufruf (im Repo-Ordner, mit dem venv):
-    venv\\Scripts\\python tools\\find_address_owner.py "C:\\Pfad\\wallet-2.dat" NGbJiAAautYLi57zk7D66e9kLtau5ZHJUC N4aGCKf7V9HTDD8JG6CQKMj8TjxVi29HmG
+    venv\\Scripts\\python tools\\find_address_owner.py "C:\\Pfad\\wallet-2.dat" ADRESSE1 ADRESSE2
 
 Optionen:  --max 300        Indizes je Kette (Standard 300)
            --passphrase     Wallet wurde mit BIP-39-Passphrase angelegt

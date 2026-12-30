@@ -14,6 +14,7 @@ https://github.com/neubuot/doichain-wallet-xt
 import os
 import sys
 import json
+import math
 import logging
 import threading
 import time
@@ -108,7 +109,7 @@ def _ca_bundle_path() -> Optional[str]:
 # ──────────────────────────────────────────────
 
 APP_NAME = "DOI-Wallet-iX"
-APP_VERSION = "0.9.9"
+APP_VERSION = "0.9.11"
 COPYRIGHT = "© 2026 Ottmar Neuburger, WEBanizer AG"
 LICENSE_INFO = "Open Source – MIT License"
 GITHUB_URL = "https://github.com/neubuot/doichain-wallet-xt"
@@ -138,10 +139,40 @@ RADIUS_CARD = 14
 RADIUS_DIALOG = 12
 
 
+def _config_path() -> Path:
+    """
+    Pfad der config.yaml: im EXE-Betrieb im Ordner config neben der EXE (wie im
+    Handbuch beschrieben). PROJECT_ROOT ist dort das Temp-Verzeichnis _MEI...,
+    das beim Beenden geloescht wird, gespeicherte Einstellungen gingen verloren.
+    """
+    base = Path(sys.executable).parent if getattr(sys, "frozen", False) else PROJECT_ROOT
+    return base / "config" / "config.yaml"
+
+
+def free_wallet_path(preferred: str, reserved=()) -> str:
+    """
+    Dateiname fuer ein neues Wallet, der keine vorhandene Datei ueberschreibt.
+    Belegt ist ein Name auch, wenn nur seine State-Datei existiert oder ein
+    anderer Tab ihn benutzt.
+    """
+    taken = {os.path.abspath(p) for p in reserved if p}
+
+    def _free(path):
+        return not (os.path.exists(path) or os.path.exists(path + ".state.json")
+                    or os.path.abspath(path) in taken)
+
+    if _free(preferred):
+        return preferred
+    n = 1
+    while not _free(f"wallet-{n}.dat"):
+        n += 1
+    return f"wallet-{n}.dat"
+
+
 def load_config():
     """Lädt config.yaml (fehlertolerant)."""
     try:
-        config_path = PROJECT_ROOT / "config" / "config.yaml"
+        config_path = _config_path()
         logger.debug(f"load_config → {config_path} (exists={config_path.exists()})")
         if config_path.exists():
             import yaml
@@ -157,9 +188,8 @@ def load_config():
 def save_config(config: dict):
     """Speichert config.yaml."""
     try:
-        config_dir = PROJECT_ROOT / "config"
-        config_dir.mkdir(exist_ok=True)
-        config_path = config_dir / "config.yaml"
+        config_path = _config_path()
+        config_path.parent.mkdir(exist_ok=True)
         logger.debug(f"save_config → {config_path}")
         import yaml
         with open(config_path, "w") as f:
@@ -188,12 +218,16 @@ def setup_logging():
 # ──────────────────────────────────────────────
 
 class PasswordConfirmDialog(ctk.CTkToplevel):
-    """Passwort-Bestätigungs-Dialog mit maskierter Eingabe."""
+    """
+    Passwort-Bestätigungs-Dialog mit maskierter Eingabe.
 
-    def __init__(self, parent, title: str, message: str):
+    detail: hervorgehobene Zeile zum Vergleichen (z.B. Empfaengeradresse).
+    """
+
+    def __init__(self, parent, title: str, message: str, detail: str = ""):
         super().__init__(parent)
         self.title(title)
-        self.geometry("400x200")
+        self.geometry("480x290")
         self.resizable(False, False)
         self.configure(fg_color=COLOR_BG)
         self.transient(parent)
@@ -205,8 +239,16 @@ class PasswordConfirmDialog(ctk.CTkToplevel):
             self, text=message,
             font=ctk.CTkFont(size=13),
             text_color=COLOR_TEXT,
-            wraplength=350,
+            wraplength=430,
         ).pack(padx=20, pady=(20, 10))
+
+        if detail:
+            ctk.CTkLabel(
+                self, text=detail,
+                font=ctk.CTkFont(family="Consolas", size=15),
+                text_color=COLOR_WARNING,
+                wraplength=430,
+            ).pack(padx=20, pady=(0, 12))
 
         self._entry = ctk.CTkEntry(
             self, show="●", width=300, height=38,
@@ -270,6 +312,10 @@ def shorten_addr(addr, n=8):
     if len(addr) <= n * 2 + 3:
         return addr
     return f"{addr[:n]}...{addr[-n:]}"
+
+def group_addr(addr):
+    """Vollstaendige Adresse in Viererbloecken, zum Vergleichen vor dem Senden."""
+    return " ".join(addr[i:i + 4] for i in range(0, len(addr), 4))
 
 
 # ──────────────────────────────────────────────
@@ -919,6 +965,11 @@ class WalletApp(ctk.CTk):
             else:
                 btn.configure(fg_color="transparent", text_color=COLOR_TEXT_DIM)
 
+    def _new_wallet_path(self, index):
+        """Freier Dateiname fuer ein neues Wallet in diesem Slot."""
+        return free_wallet_path(f"wallet-{index+1}.dat",
+                                [s.get("dat_file") for s in self._wallet_slots])
+
     def _open_wallet_for_slot(self, index):
         """Oeffnet den StartupDialog fuer einen bestimmten Slot."""
         dialog = StartupDialog(self)
@@ -940,13 +991,13 @@ class WalletApp(ctk.CTk):
 
             if action == "create":
                 mnemonic = wm.create(data["password"])
-                dat_file = f"wallet-{index+1}.dat"
+                dat_file = self._new_wallet_path(index)
                 wm.save(dat_file)
                 seed_dlg = SeedDialog(self, mnemonic)
                 self.wait_window(seed_dlg)
             elif action == "restore":
                 wm.restore(data["mnemonic"], data["password"])
-                dat_file = f"wallet-{index+1}.dat"
+                dat_file = self._new_wallet_path(index)
                 wm.save(dat_file)
             elif action == "load":
                 wm.load(data["path"], data["password"])
@@ -961,6 +1012,7 @@ class WalletApp(ctk.CTk):
         slot["wm"] = wm
         slot["dat_file"] = dat_file
         slot["loaded"] = True
+        slot["hist_data"] = {}
         slot["balances"] = {"doi": 0, "trx": 0, "usdt": 0, "eth": 0, "wdoi": 0}
         slot["bal_status"] = {}
         slot["doi_connected"] = False
@@ -1251,7 +1303,7 @@ class WalletApp(ctk.CTk):
                 result = self.wm.doi.validate_unconfirmed()
                 if result.get("invalidated", 0) > 0:
                     # Dashboard nach Cache-Update neu rendern
-                    self.after(0, self._refresh_dashboard)
+                    self._safe_after(0, self._refresh_dashboard)
             except Exception:
                 pass
 
@@ -1678,15 +1730,24 @@ class WalletApp(ctk.CTk):
         self._hist_filter.set("Alle")
         self._hist_filter.pack(fill="x", pady=(0, 10))
 
+        # Statuszeile: Laden und Fehler, ohne die Liste zu loeschen
+        self._hist_status = ctk.CTkLabel(
+            page, text="", font=ctk.CTkFont(size=12), text_color=COLOR_WARNING,
+            anchor="w", justify="left", wraplength=700, height=18,
+        )
+        self._hist_status.pack(fill="x")
+
         # Scrollbare Transaktionsliste
         self._hist_scroll = ctk.CTkScrollableFrame(page, fg_color="transparent")
         self._hist_scroll.pack(fill="both", expand=True)
 
         # Interner Cache
         self._hist_data = {}  # {chain: [tx, ...]}
+        self._hist_shown = self.HISTORY_CARDS
 
     def _on_hist_filter(self, value):
         """Filter gewechselt → Anzeige aktualisieren."""
+        self._hist_shown = self.HISTORY_CARDS
         self._render_history()
 
     def _refresh_history_async(self, force=False):
@@ -1705,46 +1766,35 @@ class WalletApp(ctk.CTk):
         self._hist_loading = True
         slot_idx = self._active_slot
 
-        # Status direkt in der Liste anzeigen (alte Einträge löschen)
-        for widget in self._hist_scroll.winfo_children():
-            widget.destroy()
-        ctk.CTkLabel(
-            self._hist_scroll, text="⏳ Lade Transaktionen...",
-            font=ctk.CTkFont(size=13), text_color=COLOR_WARNING,
-        ).pack(pady=20)
+        # Vorhandene Eintraege bleiben waehrend des Ladens sichtbar
+        self._update_hist_status("⏳ Lade Transaktionen...")
+        self._render_history(keep_scroll=True)
         threading.Thread(
             target=self._load_history, args=(slot_idx, gen), daemon=True
         ).start()
 
     def _update_hist_status(self, text):
-        """Zeigt Status-Text in der Transaktionsliste."""
-        try:
-            for widget in self._hist_scroll.winfo_children():
-                widget.destroy()
-            ctk.CTkLabel(
-                self._hist_scroll, text=text,
-                font=ctk.CTkFont(size=13), text_color=COLOR_WARNING,
-            ).pack(pady=20)
-        except Exception:
-            pass
+        """Zeigt Status-Text über der Transaktionsliste."""
+        self._hist_status.configure(text=text)
 
     def _load_history(self, slot_idx=None, gen=None):
         """
         Lädt Transaktionen aller Chains (Hintergrund-Thread).
 
-        Slot-gebunden: wm wird beim Thread-Start eingefroren und das Ergebnis
-        in den Slot-eigenen Speicher geschrieben. Die UI wird nur aktualisiert,
-        wenn der Slot noch aktiv und die Generation noch aktuell ist – sonst
-        wuerde ein Tab-Wechsel mitten im Fetch Daten von Wallet A in Slot B
-        anzeigen/speichern.
+        Slot-gebunden: wm wird beim Thread-Start eingefroren, die UI wird nur
+        aktualisiert, wenn Slot, Wallet und Generation noch aktuell sind.
+        Jede Chain erscheint, sobald sie geladen ist. Scheitert eine, bleiben
+        ihre zuletzt geladenen Eintraege stehen.
         """
         if slot_idx is None:
             slot_idx = self._active_slot
         slot = self._wallet_slots[slot_idx]
         wm = slot["wm"]
+        old = {k: v for k, v in (slot.get("hist_data") or {}).items()
+               if not k.startswith("_")}
 
         def _still_current():
-            return (slot_idx == self._active_slot
+            return (slot_idx == self._active_slot and slot["wm"] is wm
                     and (gen is None or gen == self._hist_gen))
 
         def _finish():
@@ -1752,28 +1802,48 @@ class WalletApp(ctk.CTk):
             if gen is None or gen == self._hist_gen:
                 self._hist_loading = False
 
-        if not wm:
-            self._safe_after(0, _finish)
-            return
-
         def _status_cb(text):
-            def _upd(text=text):
+            self._safe_after(
+                0, lambda: self._update_hist_status(text) if _still_current() else None)
+
+        def _chain_cb(chain, partial):
+            if partial[chain] == old.get(chain):
+                return  # unveraendert, kein Neuzeichnen noetig
+            merged = {**old, **partial}
+
+            def _show():
                 if _still_current():
-                    self._update_hist_status(text)
-            self._safe_after(0, _upd)
+                    self._hist_data = merged
+                    self._render_history(keep_scroll=True)
+            self._safe_after(0, _show)
 
-        data = self._fetch_history_data(wm, full=False, status_cb=_status_cb)
-
-        # Ergebnis in den Slot-eigenen Speicher schreiben; UI nur aktualisieren,
-        # wenn dieser Slot noch aktiv und die Generation noch aktuell ist.
-        slot["hist_data"] = data
+        data = dict(old)
+        try:
+            if wm:
+                data.update(self._fetch_history_data(
+                    wm, full=False, status_cb=_status_cb, chain_cb=_chain_cb))
+                # Teilliste mit den zuletzt geladenen Eintraegen ergaenzen
+                for chain in map(str.lower, data["_incomplete"]):
+                    known = {t.get("hash") for t in data.get(chain, [])}
+                    data[chain] = data.get(chain, []) + [
+                        t for t in old.get(chain, []) if t.get("hash") not in known]
+        except Exception as e:
+            logger.error("Transaktionen konnten nicht geladen werden: %s", e, exc_info=True)
+            data["_incomplete"] = ["alle Währungen"]
 
         def _apply():
             _finish()
+            if slot["wm"] is wm:
+                slot["hist_data"] = data
             if not _still_current():
                 return
             self._hist_data = data
-            self._render_history()
+            incomplete = data.get("_incomplete")
+            self._update_hist_status(
+                "⚠ Liste unvollständig – Abruf fehlgeschlagen für: "
+                + ", ".join(incomplete) + " (Netzwerk prüfen, 🔄 erneut laden)"
+                if incomplete else "")
+            self._render_history(keep_scroll=True)
 
         self._safe_after(0, _apply)
 
@@ -1781,8 +1851,10 @@ class WalletApp(ctk.CTk):
     # 200; bei 20 fehlten aeltere Buchungen bzw. TRX-Transfers, wenn die
     # letzten 20 Konto-Eintraege USDT-Transfers waren). Export: alle Seiten.
     HISTORY_DISPLAY_LIMIT = 200
+    HISTORY_CARDS = 50  # Karten je Schritt ("Weitere anzeigen")
 
-    def _fetch_history_data(self, wm, full: bool = False, status_cb=None) -> dict:
+    def _fetch_history_data(self, wm, full: bool = False, status_cb=None,
+                            chain_cb=None) -> dict:
         """
         Laedt die Transaktionen aller Chains fuer ein Wallet (Worker-Thread).
 
@@ -1790,11 +1862,13 @@ class WalletApp(ctk.CTk):
             wm: WalletManager des Slots (eingefroren beim Thread-Start)
             full: True = alle Seiten laden (Export), False = Anzeige-Limit
             status_cb: optionaler Callback(text) fuer Fortschrittsmeldungen
+            chain_cb: optionaler Callback(chain, bisherige Daten) je Chain
 
         Returns:
             {chain: [tx, ...], "_incomplete": [chain, ...]}
             "_incomplete" listet Chains, deren Abruf Fehler hatte, damit die
-            GUI eine Teilliste nicht als vollstaendig ausgibt.
+            GUI eine Teilliste nicht als vollstaendig ausgibt. Gescheiterte
+            Chains fehlen im Ergebnis.
         """
         limit = None if full else self.HISTORY_DISPLAY_LIMIT
         data = {}
@@ -1807,353 +1881,60 @@ class WalletApp(ctk.CTk):
                 except Exception:
                     pass
 
-        # ETH + wDOI Transaktionen (RPC-basiert)
-        if wm.eth:
-            _say("⏳ Lade wDOI-Transaktionen...")
+        def _load(chain, label, fn):
+            """Laedt eine Chain. Ein Fehler betrifft nur diese Chain."""
+            _say(f"⏳ Lade {label}-Transaktionen...")
             try:
-                data["wdoi"] = wm.eth.get_wdoi_history(limit=limit)
-                logger.debug(f"wDOI-History: {len(data['wdoi'])} TXs")
+                txs = fn()
+                if not isinstance(txs, list):
+                    raise ValueError(f"unerwartete Antwort: {type(txs).__name__}")
             except Exception as e:
-                logger.debug(f"wDOI-History Error: {e}")
-                data["wdoi"] = []
-                incomplete.append("wDOI")
+                logger.warning("%s-Transaktionen nicht abrufbar: %s", label, e)
+                incomplete.append(label)
+                return
+            data[chain] = txs
+            if chain_cb and label not in incomplete:
+                chain_cb(chain, dict(data))
 
-            _say("⏳ Lade ETH-Transaktionen...")
-            try:
-                data["eth"] = self._load_eth_history_rpc(wm, data.get("wdoi", []), full=full)
-                logger.debug(f"ETH-History (RPC): {len(data['eth'])} TXs")
-            except Exception as e:
-                logger.debug(f"ETH-History Error: {e}", exc_info=True)
-                data["eth"] = []
-                incomplete.append("ETH")
-
-        # DOI-Transaktionen (mit Betraegen via ElectrumX TX-Lookup)
-        if wm.doi:
-            _say("⏳ Lade DOI-Transaktionen...")
-            try:
-                doi_hist = wm.doi.get_history()
-                if not getattr(wm.doi, "last_history_complete", True):
-                    incomplete.append("DOI")
-                raw_list = []
-                if isinstance(doi_hist, list):
-                    raw_list = doi_hist
-                elif isinstance(doi_hist, dict):
-                    for key in ["transactions", "txs", "history", "data"]:
-                        if key in doi_hist and isinstance(doi_hist[key], list):
-                            raw_list = doi_hist[key]
-                            break
-                logger.debug(f"DOI raw history: {len(raw_list)} TXs")
-                _say(f"⏳ Lade DOI-Beträge ({len(raw_list)} TXs)...")
-                max_txs = None if full else 200
-                data["doi"] = self._enrich_doi_history(wm, raw_list, max_txs=max_txs)
-
-                # v0.9.6.6: Reconcile - falls Enrich TXs schluckt, Platzhalter anlegen
-                if isinstance(data.get("doi"), list):
-                    _enriched_hashes = {_e.get("hash", "") for _e in data["doi"] if isinstance(_e, dict)}
-                    for _raw in raw_list:
-                        if not isinstance(_raw, dict):
-                            continue
-                        _rh = _raw.get("tx_hash", "")
-                        if _rh and _rh not in _enriched_hashes:
-                            data["doi"].append({
-                                "hash": _rh,
-                                "direction": "unknown",
-                                "value": 0,
-                                "symbol": "DOI",
-                                "timestamp": 0,
-                                "from": "",
-                                "to": "",
-                                "block": _raw.get("height", 0),
-                            })
-                logger.debug(f"DOI-History: {len(data.get('doi', []))} TXs (enriched)")
-            except Exception as e:
-                logger.debug(f"DOI-History Error: {e}", exc_info=True)
-                data["doi"] = []
+        def _load_doi():
+            raw_list = wm.doi.get_history()
+            if not isinstance(raw_list, list):
+                raise ValueError("keine DOI-History erhalten")
+            if not getattr(wm.doi, "last_history_complete", True):
                 incomplete.append("DOI")
+            try:
+                self._block_heights["doi"] = wm.doi.electrum.get_tip()["height"]
+            except Exception as e:
+                logger.debug("Blockhoehe nicht abrufbar: %s", e)
+            _say(f"⏳ Lade DOI-Beträge ({len(raw_list)} TXs)...")
+            txs = self._enrich_doi_history(
+                wm, raw_list, max_txs=None if full else self.HISTORY_DISPLAY_LIMIT)
 
-        # Tron-Transaktionen
+            # Reconcile: TXs ohne ermittelten Betrag als Platzhalter behalten
+            known = {t.get("hash") or t.get("tx_hash", "") for t in txs}
+            for raw in raw_list:
+                tx_hash = raw.get("tx_hash", "")
+                if tx_hash and tx_hash not in known:
+                    txs.append({
+                        "hash": tx_hash, "direction": "unknown", "value": 0,
+                        "symbol": "DOI", "timestamp": 0, "from": "", "to": "",
+                        "block": raw.get("height", 0),
+                    })
+            return txs
+
+        # DOI zuerst: Hauptwaehrung des Wallets. Fremde Dienste (TronGrid,
+        # Routescan) duerfen sie nicht aufhalten.
+        if wm.doi:
+            _load("doi", "DOI", _load_doi)
         if wm.tron:
-            _say("⏳ Lade TRX-Transaktionen...")
-            try:
-                trx_hist = wm.tron.get_history(limit=limit)
-                if isinstance(trx_hist, list):
-                    data["trx"] = trx_hist
-                elif isinstance(trx_hist, dict) and "data" in trx_hist:
-                    data["trx"] = trx_hist["data"]
-                else:
-                    data["trx"] = []
-            except Exception as e:
-                logger.debug(f"TRX-History Error: {e}")
-                data["trx"] = []
-                incomplete.append("TRX")
-
-            _say("⏳ Lade USDT-Transaktionen...")
-            try:
-                usdt_hist = wm.tron.get_usdt_history(limit=limit)
-                if isinstance(usdt_hist, list):
-                    data["usdt"] = usdt_hist
-                elif isinstance(usdt_hist, dict) and "data" in usdt_hist:
-                    data["usdt"] = usdt_hist["data"]
-                else:
-                    data["usdt"] = []
-            except Exception as e:
-                logger.debug(f"USDT-History Error: {e}")
-                data["usdt"] = []
-                incomplete.append("USDT")
+            _load("trx", "TRX", lambda: wm.tron.get_history(limit=limit))
+            _load("usdt", "USDT", lambda: wm.tron.get_usdt_history(limit=limit))
+        if wm.eth:
+            _load("wdoi", "wDOI", lambda: wm.eth.get_wdoi_history(limit=limit))
+            _load("eth", "ETH", lambda: wm.eth.get_eth_history(limit=limit))
 
         data["_incomplete"] = incomplete
         return data
-
-    def _load_eth_history_rpc(self, wm, wdoi_txs: list = None, full: bool = False) -> list:
-        """
-        Lädt ETH-Transaktionshistory über Web3 RPC.
-        Nutzt wDOI TX-Hashes + Etherscan API Fallback.
-        """
-        eth = wm.eth
-        w3 = getattr(eth, "_w3", None)
-        if not w3:
-            logger.debug("ETH-RPC: Kein Web3-Client")
-            return []
-
-        addr = eth.address
-        if not addr:
-            return []
-
-        addr_lower = addr.lower()
-        seen_hashes = set()
-        eth_txs = []
-
-        # ── Schritt 1: wDOI TX-Hashes → ETH-Details laden ──
-        if wdoi_txs:
-            logger.debug(f"ETH-RPC: Lade Details für {len(wdoi_txs)} wDOI-TXs")
-            for wdoi_tx in wdoi_txs:
-                tx_hash = wdoi_tx.get("hash", "")
-                if not tx_hash or tx_hash in seen_hashes:
-                    continue
-                seen_hashes.add(tx_hash)
-
-                try:
-                    tx = w3.eth.get_transaction(tx_hash)
-                    receipt = w3.eth.get_transaction_receipt(tx_hash)
-                    if not tx or not receipt:
-                        continue
-
-                    from_addr = (tx.get("from", "") or "")
-                    to_addr = (tx.get("to", "") or "")
-                    value_wei = tx.get("value", 0)
-                    gas_used = receipt.get("gasUsed", 0)
-                    gas_price = receipt.get("effectiveGasPrice",
-                                tx.get("gasPrice", 0))
-                    gas_cost_wei = gas_used * gas_price
-                    block_num = tx.get("blockNumber", 0)
-                    is_from_us = from_addr.lower() == addr_lower
-
-                    # Timestamp aus wDOI-TX oder Block
-                    ts = wdoi_tx.get("timestamp", 0)
-                    if not ts:
-                        try:
-                            block = w3.eth.get_block(block_num)
-                            ts = block.get("timestamp", 0)
-                        except Exception:
-                            pass
-
-                    # Gas-Kosten als ETH-TX
-                    if is_from_us and gas_cost_wei > 0:
-                        gas_eth = gas_cost_wei / 1e18
-                        if value_wei > 0:
-                            total = (value_wei + gas_cost_wei) / 1e18
-                            eth_txs.append({
-                                "hash": tx_hash, "from": from_addr, "to": to_addr,
-                                "value": total, "symbol": "ETH", "timestamp": ts,
-                                "direction": "sent", "block": block_num,
-                            })
-                        else:
-                            eth_txs.append({
-                                "hash": tx_hash, "from": from_addr, "to": to_addr,
-                                "value": gas_eth, "symbol": "ETH", "timestamp": ts,
-                                "direction": "sent", "block": block_num,
-                                "note": "gas",
-                            })
-                    elif value_wei > 0:
-                        eth_txs.append({
-                            "hash": tx_hash, "from": from_addr, "to": to_addr,
-                            "value": value_wei / 1e18, "symbol": "ETH",
-                            "timestamp": ts, "direction": "received",
-                            "block": block_num,
-                        })
-
-                    logger.debug(f"ETH-RPC TX {tx_hash[:12]}: "
-                          f"val={value_wei/1e18:.6f} gas={gas_cost_wei/1e18:.6f} "
-                          f"{'from_us' if is_from_us else 'to_us'}")
-
-                except Exception as e:
-                    logger.debug(f"ETH-RPC TX {tx_hash[:12]} error: {e}")
-
-        # ── Schritt 2: Blockscout API (kostenlos, kein Key nötig) ──
-        import urllib.request
-        import json as _json
-
-        api_sources = [
-            ("Blockscout",
-             f"https://eth.blockscout.com/api/v2/addresses/{addr_lower}/transactions"),
-            ("Etherscan",
-             f"https://api.etherscan.io/api?module=account&action=txlist"
-             f"&address={addr}&startblock=0&endblock=99999999"
-             f"&page=1&offset={1000 if full else 50}&sort=desc"),
-        ]
-        blockscout_max_pages = 40 if full else 1
-
-        for api_name, url in api_sources:
-            try:
-                logger.debug(f"ETH-RPC: {api_name} → {url[:80]}...")
-                req = urllib.request.Request(url, headers={
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-                    "Accept": "application/json",
-                })
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    api_data = _json.loads(resp.read().decode())
-
-                if api_name == "Blockscout":
-                    # Blockscout v2 Format: {"items": [{...}, ...]}
-                    items = api_data.get("items", [])
-                    # v0.9.8: weitere Seiten (next_page_params) fuer den Export
-                    _next = api_data.get("next_page_params")
-                    _pages = 1
-                    while _next and _pages < blockscout_max_pages:
-                        import urllib.parse as _up
-                        _url2 = url + "?" + _up.urlencode({k: v for k, v in _next.items() if v is not None})
-                        _req2 = urllib.request.Request(_url2, headers={
-                            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-                            "Accept": "application/json",
-                        })
-                        with urllib.request.urlopen(_req2, timeout=15) as _r2:
-                            _d2 = _json.loads(_r2.read().decode())
-                        _more = _d2.get("items", [])
-                        if not _more:
-                            break
-                        items.extend(_more)
-                        _next = _d2.get("next_page_params")
-                        _pages += 1
-                    logger.debug(f"ETH-RPC: Blockscout lieferte {len(items)} TXs")
-                    if items:
-                        first = items[0]
-                        logger.debug(f"ETH-RPC: Blockscout TX[0] keys: {list(first.keys())[:15]}")
-                        logger.debug(f"ETH-RPC: Blockscout TX[0] value={first.get('value')} "
-                              f"fee={first.get('fee')} from={first.get('from')} to={first.get('to')}")
-                    for tx_item in items:
-                        tx_hash = tx_item.get("hash", "")
-                        if tx_hash in seen_hashes:
-                            continue
-                        seen_hashes.add(tx_hash)
-
-                        value_wei = int(tx_item.get("value", "0") or "0")
-                        # Fee kann String oder Dict sein
-                        fee_raw = tx_item.get("fee", {})
-                        if isinstance(fee_raw, dict):
-                            fee_wei = int(fee_raw.get("value", "0") or "0")
-                        else:
-                            fee_wei = int(fee_raw or "0")
-                        from_addr = tx_item.get("from", {})
-                        to_addr = tx_item.get("to", {})
-                        from_hash = (from_addr.get("hash", "") if isinstance(from_addr, dict)
-                                     else str(from_addr))
-                        to_hash = (to_addr.get("hash", "") if isinstance(to_addr, dict)
-                                   else str(to_addr))
-                        ts_str = tx_item.get("timestamp", "")
-                        block_num = tx_item.get("block_number",
-                                    tx_item.get("block", 0))
-
-                        # Timestamp: ISO → Unix
-                        ts = 0
-                        if ts_str:
-                            try:
-                                from datetime import datetime, timezone
-                                dt = datetime.fromisoformat(
-                                    ts_str.replace("Z", "+00:00"))
-                                ts = int(dt.timestamp())
-                            except Exception:
-                                pass
-
-                        is_from_us = from_hash.lower() == addr_lower
-
-                        logger.debug(f"ETH-RPC: Blockscout TX {tx_hash[:12]}: "
-                              f"val={value_wei} fee={fee_wei} "
-                              f"{'from_us' if is_from_us else 'to_us'}")
-
-                        if is_from_us:
-                            total = (value_wei + fee_wei) / 1e18
-                            if total > 0:
-                                eth_txs.append({
-                                    "hash": tx_hash, "from": from_hash,
-                                    "to": to_hash, "value": total,
-                                    "symbol": "ETH", "timestamp": ts,
-                                    "direction": "sent", "block": block_num,
-                                })
-                        elif value_wei > 0:
-                            eth_txs.append({
-                                "hash": tx_hash, "from": from_hash,
-                                "to": to_hash, "value": value_wei / 1e18,
-                                "symbol": "ETH", "timestamp": ts,
-                                "direction": "received", "block": block_num,
-                            })
-
-                    if items:
-                        break  # Blockscout hat funktioniert
-
-                elif api_name == "Etherscan":
-                    status = api_data.get("status")
-                    result_list = api_data.get("result", [])
-                    logger.debug(f"ETH-RPC: Etherscan status={status} "
-                          f"count={len(result_list) if isinstance(result_list, list) else 'N/A'}")
-
-                    if status == "1" and isinstance(result_list, list):
-                        for tx_item in result_list:
-                            tx_hash = tx_item.get("hash", "")
-                            if tx_hash in seen_hashes:
-                                continue
-                            seen_hashes.add(tx_hash)
-
-                            value_wei = int(tx_item.get("value", 0))
-                            gas_used = int(tx_item.get("gasUsed", 0))
-                            gas_price = int(tx_item.get("gasPrice", 0))
-                            from_addr = tx_item.get("from", "")
-                            to_addr = tx_item.get("to", "")
-                            ts = int(tx_item.get("timeStamp", 0))
-                            block_num = int(tx_item.get("blockNumber", 0))
-                            is_from_us = from_addr.lower() == addr_lower
-
-                            if is_from_us:
-                                total = (value_wei + gas_used * gas_price) / 1e18
-                                eth_txs.append({
-                                    "hash": tx_hash, "from": from_addr,
-                                    "to": to_addr,
-                                    "value": max(total, gas_used * gas_price / 1e18),
-                                    "symbol": "ETH", "timestamp": ts,
-                                    "direction": "sent", "block": block_num,
-                                })
-                            elif value_wei > 0:
-                                eth_txs.append({
-                                    "hash": tx_hash, "from": from_addr,
-                                    "to": to_addr, "value": value_wei / 1e18,
-                                    "symbol": "ETH", "timestamp": ts,
-                                    "direction": "received", "block": block_num,
-                                })
-                        break  # Etherscan hat funktioniert
-
-            except Exception as e:
-                logger.debug(f"ETH-RPC: {api_name} Fehler: {e}")
-
-        # ── Deduplizieren und sortieren ──
-        unique = {}
-        for tx in eth_txs:
-            key = tx["hash"] + tx.get("note", "")
-            if key not in unique:
-                unique[key] = tx
-        result = sorted(unique.values(),
-                        key=lambda x: x.get("timestamp", 0), reverse=True)
-
-        logger.debug(f"ETH-RPC: {len(result)} unique ETH-TXs")
-        return result
 
     def _enrich_doi_history(self, wm, raw_history: list, max_txs: int = 200) -> list:
         """
@@ -2514,24 +2295,15 @@ class WalletApp(ctk.CTk):
 
         return our_addrs
 
-    def _render_history(self):
+    def _render_history(self, keep_scroll=False):
         """Transaktionsliste rendern."""
+        canvas = getattr(self._hist_scroll, "_parent_canvas", None)
+        scroll_pos = canvas.yview()[0] if keep_scroll and canvas else 0
         # Alte Einträge löschen
         for widget in self._hist_scroll.winfo_children():
             widget.destroy()
 
         chain_filter = self._hist_filter.get()
-
-        # v0.9.8: Hinweis, wenn der Abruf einzelner Chains fehlschlug
-        incomplete = self._hist_data.get("_incomplete") or []
-        if incomplete:
-            ctk.CTkLabel(
-                self._hist_scroll,
-                text="⚠ Liste unvollständig – Abruf fehlgeschlagen für: "
-                     + ", ".join(incomplete) + " (Netzwerk prüfen, 🔄 erneut laden)",
-                font=ctk.CTkFont(size=12), text_color=COLOR_WARNING,
-                wraplength=700, justify="left",
-            ).pack(fill="x", pady=(0, 6))
 
         # Alle Transaktionen sammeln und normalisieren
         all_txs = []
@@ -2563,21 +2335,41 @@ class WalletApp(ctk.CTk):
         if not all_txs:
             ctk.CTkLabel(
                 self._hist_scroll,
-                text="Keine Transaktionen gefunden.",
+                text=self._empty_history_text(),
                 font=ctk.CTkFont(size=14),
                 text_color=COLOR_TEXT_DIM,
             ).pack(pady=30)
             return
 
         # Transaktionen anzeigen
-        for tx in all_txs[:50]:  # Max 50 anzeigen
+        for tx in all_txs[:self._hist_shown]:
             self._make_tx_card(self._hist_scroll, tx)
+        if len(all_txs) > self._hist_shown:
+            ctk.CTkButton(
+                self._hist_scroll, height=32, fg_color=COLOR_CARD, hover_color="#2a3a5c",
+                text=f"Weitere anzeigen ({self._hist_shown} von {len(all_txs)})",
+                command=self._show_more_history,
+            ).pack(pady=8)
 
-        # Scroll-Position zurücksetzen (nach oben)
-        try:
-            self._hist_scroll._parent_canvas.yview_moveto(0)
-        except Exception:
-            pass
+        # Scroll-Position setzen (oben bzw. beim Aktualisieren unveraendert)
+        if canvas:
+            self._hist_scroll.update_idletasks()
+            canvas.yview_moveto(scroll_pos)
+
+    def _show_more_history(self):
+        """Zeigt die naechsten bereits geladenen Transaktionen."""
+        self._hist_shown += self.HISTORY_CARDS
+        self._render_history(keep_scroll=True)
+
+    def _empty_history_text(self):
+        """Text der leeren Liste: Laden und Fehler nicht als 'keine' ausgeben."""
+        if self._hist_loading:
+            return "⏳ Transaktionen werden geladen..."
+        if not self.wm:
+            return "Kein Wallet geladen."
+        if self._hist_data.get("_incomplete"):
+            return "Transaktionen konnten nicht vollständig geladen werden."
+        return "Keine Transaktionen gefunden."
 
     def _normalize_tx(self, tx, chain, wm=None):
         """
@@ -2671,9 +2463,8 @@ class WalletApp(ctk.CTk):
                     "timestamp": int(ts),
                     "from": from_hex,
                     "to": to_hex,
-                    # v0.9.6: block-Feld aus TronGrid-Antwort uebernehmen,
-                    # sonst zeigt _make_tx_card immer "Unbestaetigt"
                     "block": tx.get("blockNumber", tx.get("block_number", 0)),
+                    "confirmed": True,  # Abfrage mit only_confirmed
                 }
 
             # ── USDT (TRC-20 Token-Transfer) ──
@@ -2685,13 +2476,10 @@ class WalletApp(ctk.CTk):
 
                 from_addr = tx.get("from", tx.get("transferFromAddress", ""))
                 to_addr = tx.get("to", tx.get("transferToAddress", ""))
-                value = tx.get("value", tx.get("amount", 0))
-                if isinstance(value, str):
-                    value = float(value)
-
-                # USDT TRC-20: Wert in kleinster Einheit (6 Dezimalstellen)
-                if abs(value) > 100000:
-                    value = value / 1e6
+                # TronGrid liefert immer die kleinste Einheit. Eine Umrechnung nur
+                # bei grossen Werten zeigte 0,05 USDT als 50.000 USDT an.
+                decimals = int((tx.get("token_info") or {}).get("decimals", 6))
+                value = int(tx.get("value", tx.get("amount", 0)) or 0) / 10 ** decimals
 
                 # Fallback: aus raw_data extrahieren
                 if not from_addr and not to_addr:
@@ -2719,8 +2507,9 @@ class WalletApp(ctk.CTk):
                     "timestamp": int(ts),
                     "from": from_addr,
                     "to": to_addr,
-                    # v0.9.6: gleicher Fix wie TRX
+                    # TRC-20-Antworten enthalten keine Blocknummer
                     "block": tx.get("blockNumber", tx.get("block_number", 0)),
+                    "confirmed": True,  # Abfrage mit only_confirmed
                 }
 
             return None
@@ -2811,7 +2600,10 @@ class WalletApp(ctk.CTk):
         # Bestaetigungs-Status ermitteln
         block = tx.get("block", tx.get("height", 0))
         symbol = tx.get("symbol", "?")
-        if block == 0 or block is None:
+        if tx.get("confirmed"):
+            confirm_str = "Bestaetigt"
+            confirm_color = COLOR_TEXT_DIM
+        elif not block or block < 0:
             confirm_str = "Unbestaetigt"
             confirm_color = COLOR_WARNING
         else:
@@ -2830,7 +2622,7 @@ class WalletApp(ctk.CTk):
         ctk.CTkLabel(
             left, text=f"{time_str}  ·  {confirm_str}",
             font=ctk.CTkFont(size=11),
-            text_color=confirm_color if block == 0 or block is None else COLOR_TEXT_DIM,
+            text_color=confirm_color,
         ).pack(anchor="w")
 
         # Rechts: Betrag
@@ -3632,6 +3424,7 @@ class WalletApp(ctk.CTk):
                 slot["wm"] = wm
                 slot["dat_file"] = dat_file
                 slot["loaded"] = True
+                slot["hist_data"] = {}
                 slot["balances"] = {"doi": 0, "trx": 0, "usdt": 0, "eth": 0, "wdoi": 0}
                 slot["bal_status"] = {}
                 slot["doi_connected"] = False
@@ -3684,8 +3477,7 @@ class WalletApp(ctk.CTk):
 
             # DOI
             try:
-                wm.connect_doi()
-                slot["doi_connected"] = True
+                slot["doi_connected"] = bool(wm.connect_doi())
             except Exception:
                 slot["doi_connected"] = False
 
@@ -3758,6 +3550,8 @@ class WalletApp(ctk.CTk):
             self._refresh_dashboard()
             self.conn_label.configure(
                 text=self._get_conn_text(), text_color=COLOR_TEXT_DIM)
+            if self._current_page == "history":
+                self._refresh_history_async(force=True)
 
         self._safe_after(0, _apply)
 
@@ -3779,7 +3573,7 @@ class WalletApp(ctk.CTk):
 
             if action == "create":
                 mnemonic = self.wm.create(data["password"])
-                dat_file = "wallet-1.dat"
+                dat_file = self._new_wallet_path(0)
                 self.wm.save(dat_file)
                 self._wallet_slots[0]["dat_file"] = dat_file
                 seed_dlg = SeedDialog(self, mnemonic)
@@ -3787,7 +3581,7 @@ class WalletApp(ctk.CTk):
 
             elif action == "restore":
                 self.wm.restore(data["mnemonic"], data["password"])
-                dat_file = "wallet-1.dat"
+                dat_file = self._new_wallet_path(0)
                 self.wm.save(dat_file)
                 self._wallet_slots[0]["dat_file"] = dat_file
 
@@ -3849,8 +3643,7 @@ class WalletApp(ctk.CTk):
 
         # DOI ElectrumX
         try:
-            wm.connect_doi()
-            slot["doi_connected"] = True
+            slot["doi_connected"] = bool(wm.connect_doi())
         except Exception:
             slot["doi_connected"] = False
 
@@ -3919,6 +3712,8 @@ class WalletApp(ctk.CTk):
             self._doi_connected = slot["doi_connected"]
             self._price_doi = slot["price_doi"]
             self._refresh_dashboard()
+            if self._current_page == "history":
+                self._refresh_history_async(force=True)
 
         self._safe_after(0, _apply)
 
@@ -4013,6 +3808,7 @@ class WalletApp(ctk.CTk):
             return
 
         self._load_balances(wm, slot["balances"], slot.setdefault("bal_status", {}))
+        slot["doi_connected"] = bool(wm.doi and wm.doi.electrum and wm.doi.electrum.is_connected)
         if xt:
             try:
                 t = xt.get_ticker()
@@ -4025,6 +3821,7 @@ class WalletApp(ctk.CTk):
                 return
             self._balances = slot["balances"].copy()
             self._bal_status = dict(slot.get("bal_status", {}))
+            self._doi_connected = slot["doi_connected"]
             self._price_doi = slot["price_doi"]
             self._refresh_dashboard()
             self.conn_label.configure(
@@ -4134,7 +3931,9 @@ class WalletApp(ctk.CTk):
         dialog = PasswordConfirmDialog(
             self,
             title="Transaktion bestätigen",
-            message=f"Sende {amount} {chain} an\n{shorten_addr(addr)}",
+            message=f"Sende {amount} {chain} an folgende Adresse.\n"
+                    "Bitte vollständig vergleichen:",
+            detail=group_addr(addr),
         )
         pw = dialog.get_input()
         if not pw:
@@ -4174,14 +3973,16 @@ class WalletApp(ctk.CTk):
         def _send_thread():
             try:
                 result = wm.send(chain, addr, amount)
-                tx_id = result.get("txid", result.get("tx_id", "N/A"))
+                # TronGrid liefert den Schluessel als "txID"
+                tx_id = result.get("txid") or result.get("txID") or "N/A"
                 self._safe_after(0, lambda: self._send_status.configure(
                     text=f"✅ Gesendet! TX: {shorten_addr(tx_id, 12)}",
                     text_color=COLOR_SUCCESS,
                 ))
                 # Tageslimit erst NACH erfolgreichem Senden verbuchen –
                 # Abbrueche/Fehler duerfen das Limit nicht verbrauchen.
-                self._safe_after(0, lambda: self._add_daily_send(eur_value))
+                if eur_value is not None:
+                    self._safe_after(0, lambda: self._add_daily_send(eur_value))
                 # Salden aktualisieren (in den Slot-eigenen Speicher)
                 self._load_balances(wm, slot["balances"], slot.setdefault("bal_status", {}))
 
@@ -4316,10 +4117,10 @@ class WalletApp(ctk.CTk):
                         o_lines.append("─" * 42)
                         for o in orders:
                             o_lines.append(
-                                f"{str(o.get('orderId',''))[:10]:<10s}  "
+                                f"{str(o.get('order_id',''))[:10]:<10s}  "
                                 f"{o.get('side',''):<6s}  "
                                 f"{float(o.get('price',0)):>10.6f}  "
-                                f"{float(o.get('origQty',0)):>10.2f}"
+                                f"{float(o.get('quantity',0)):>10.2f}"
                             )
                         oo_text = "\n".join(o_lines)
                     else:
@@ -4347,9 +4148,9 @@ class WalletApp(ctk.CTk):
             try:
                 dw_parts = []
                 for currency in ["doi", "usdt"]:
-                    info = self.xt.get_currency_info(currency)
-                    dep = "✅" if info.get("deposit_enabled") else "❌"
-                    wd = "✅" if info.get("withdraw_enabled") else "❌"
+                    chains = (self.xt.get_currency_info(currency) or {}).get("chains", [])
+                    dep = "✅" if any(c["deposit"] for c in chains) else "❌"
+                    wd = "✅" if any(c["withdraw"] for c in chains) else "❌"
                     dw_parts.append(f"{currency.upper()}: Deposit {dep}  Withdrawal {wd}")
                 dw_text = "  ·  ".join(dw_parts)
                 self.after(0, lambda: self._dw_status_label.configure(text=dw_text))
@@ -4405,6 +4206,8 @@ class WalletApp(ctk.CTk):
 
         try:
             quantity = float(self._order_quantity.get())
+            if not (math.isfinite(quantity) and quantity > 0):
+                raise ValueError
         except ValueError:
             self._order_status.configure(text="❌ Ungültige Menge!", text_color=COLOR_ERROR)
             return
@@ -4415,17 +4218,53 @@ class WalletApp(ctk.CTk):
         if order_type == "limit":
             try:
                 price = float(self._order_price.get())
+                if not (math.isfinite(price) and price > 0):
+                    raise ValueError
             except ValueError:
                 self._order_status.configure(text="❌ Ungültiger Preis!", text_color=COLOR_ERROR)
                 return
+        elif side == "buy":
+            # XT.com verlangt hier einen USDT-Betrag, das Formular kennt nur DOI
+            self._order_status.configure(
+                text="❌ Market-Kauf nicht möglich, bitte LIMIT verwenden.",
+                text_color=COLOR_ERROR)
+            return
+
+        # Echtes Geld: erst nach Bestaetigung mit dem Wallet-Passwort absenden
+        if not self.wm:
+            self._order_status.configure(text="❌ Kein Wallet geladen!", text_color=COLOR_ERROR)
+            return
+        xt = self.xt
+        if order_type == "limit":
+            terms = (f"Preis: {price:.8g} USDT je DOI\n"
+                     f"Gesamtwert: {price * quantity:,.4f} USDT")
+        else:
+            terms = "Preis: aktueller Marktpreis (der Erlös steht vorher nicht fest)"
+        pw = PasswordConfirmDialog(
+            self,
+            title="Order bestätigen",
+            message="Nach Eingabe des Wallet-Passworts geht diese Order\n"
+                    f"sofort an XT.com.\n\n{terms}",
+            detail=f"{quantity:.8f}".rstrip("0").rstrip(".")
+                   + (" DOI KAUFEN" if side == "buy" else " DOI VERKAUFEN"),
+        ).get_input()
+        if not pw:
+            self._order_status.configure(text="Abgebrochen.", text_color=COLOR_TEXT_DIM)
+            return
+        self._order_status.configure(text="⏳ Prüfe Passwort...", text_color=COLOR_WARNING)
+        self.update_idletasks()
+        if not self.wm.verify_password(pw):
+            self._order_status.configure(text="❌ Falsches Passwort!", text_color=COLOR_ERROR)
+            return
+        self._order_status.configure(text="Sende Order...", text_color=COLOR_WARNING)
 
         def _do():
             try:
                 if order_type == "limit":
-                    result = self.xt.place_limit_order(side, price, quantity)
+                    result = xt.place_limit_order(side, price, quantity)
                 else:
-                    result = self.xt.place_market_order(side, quantity)
-                order_id = result.get("orderId", "N/A")
+                    result = xt.place_market_order(side, quantity)
+                order_id = result.get("order_id") or "N/A"
                 self.after(0, lambda: self._order_status.configure(
                     text=f"✅ Order #{order_id}", text_color=COLOR_SUCCESS))
             except Exception as e:
@@ -5027,7 +4866,13 @@ class WalletApp(ctk.CTk):
         self._save_safety_settings()
 
     def _estimate_eur_value(self, amount, chain):
-        """Rechnet einen Betrag grob in EUR um (vereinfacht: USDT ≈ EUR)."""
+        """
+        Rechnet einen Betrag grob in EUR um (vereinfacht: USDT ≈ EUR).
+        None, wenn der DOI-Kurs nicht geladen ist (nicht 0: das Tageslimit
+        waere sonst wirkungslos).
+        """
+        if chain in ("DOI", "wDOI") and not self._price_doi > 0:
+            return None
         if chain == "DOI":
             return amount * self._price_doi  # DOI → USDT ≈ EUR
         elif chain == "USDT":
@@ -5051,9 +4896,21 @@ class WalletApp(ctk.CTk):
 
         eur_value = self._estimate_eur_value(amount, chain)
         today_total = self._get_today_sent_eur()
-        new_total = today_total + eur_value
+        if eur_value is None:
+            heading = "⚠️ Tageslimit nicht prüfbar!"
+            details = (f"Der DOI-Kurs ist nicht geladen, der Wert in EUR ist unbekannt.\n"
+                       f"Tageslimit: {self._daily_limit_eur:.2f} EUR\n"
+                       f"Heute gesendet: {today_total:.2f} EUR\n"
+                       f"Dieser Transfer: {amount} {chain}, wird nicht angerechnet")
+        else:
+            new_total = today_total + eur_value
+            heading = "⚠️ Tageslimit ueberschritten!"
+            details = (f"Tageslimit: {self._daily_limit_eur:.2f} EUR\n"
+                       f"Heute gesendet: {today_total:.2f} EUR\n"
+                       f"Dieser Transfer: ~{eur_value:.2f} EUR\n"
+                       f"Neuer Tagesstand: ~{new_total:.2f} EUR")
 
-        if new_total > self._daily_limit_eur:
+        if eur_value is None or new_total > self._daily_limit_eur:
             # Warndialog
             dialog = ctk.CTkToplevel(self)
             dialog.title("Tageslimit")
@@ -5064,20 +4921,18 @@ class WalletApp(ctk.CTk):
             dialog._result = False
 
             ctk.CTkLabel(
-                dialog, text="⚠️ Tageslimit ueberschritten!",
+                dialog, text=heading,
                 font=ctk.CTkFont(size=18, weight="bold"),
                 text_color=COLOR_WARNING,
             ).pack(pady=(20, 10))
 
             ctk.CTkLabel(
                 dialog,
-                text=f"Tageslimit: {self._daily_limit_eur:.2f} EUR\n"
-                     f"Heute gesendet: {today_total:.2f} EUR\n"
-                     f"Dieser Transfer: ~{eur_value:.2f} EUR\n"
-                     f"Neuer Tagesstand: ~{new_total:.2f} EUR",
+                text=details,
                 font=ctk.CTkFont(size=12),
                 text_color=COLOR_TEXT,
                 justify="left",
+                wraplength=370,
             ).pack(padx=20, pady=5)
 
             btn_frame = ctk.CTkFrame(dialog, fg_color="transparent")
@@ -5114,7 +4969,7 @@ class WalletApp(ctk.CTk):
 
         dialog = ctk.CTkToplevel(self)
         dialog.title("Transaktion wird vorbereitet...")
-        dialog.geometry("420x280")
+        dialog.geometry("480x330")
         dialog.configure(fg_color=COLOR_BG)
         dialog.transient(self)
         dialog.grab_set()
@@ -5136,9 +4991,10 @@ class WalletApp(ctk.CTk):
 
         ctk.CTkLabel(
             dialog,
-            text=f"{amount} {chain} an {shorten_addr(addr)}",
-            font=ctk.CTkFont(size=12),
-            text_color=COLOR_TEXT_DIM,
+            text=f"{amount} {chain} an\n{group_addr(addr)}",
+            font=ctk.CTkFont(family="Consolas", size=13),
+            text_color=COLOR_TEXT,
+            wraplength=430,
         ).pack(pady=5)
 
         def cancel():
