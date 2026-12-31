@@ -211,7 +211,7 @@ Sekunden – das ist beabsichtigt und schützt vor Angriffen.
 | Kanal | Adresse |
 |-------|---------|
 | E-Mail | support@webanizer.de |
-| GitHub | [github.com/neubuot/doichain-wallet-xt](https://github.com/neubuot/doichain-wallet-xt) |
+| GitHub | [github.com/neubuot/doichain-wallet-xt-public](https://github.com/neubuot/doichain-wallet-xt-public) |
 | Doichain | [www.doichain.org](https://www.doichain.org) |
 
 ---

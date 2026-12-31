@@ -34,8 +34,8 @@
 ### Schnellstart
 
 ```bash
-git clone https://github.com/neubuot/doichain-wallet-xt.git
-cd doichain-wallet-xt
+git clone https://github.com/neubuot/doichain-wallet-xt-public.git
+cd doichain-wallet-xt-public
 pip install -r requirements.txt
 ```
 
@@ -88,7 +88,7 @@ xt_com:
 ## 🏗️ Projektstruktur
 
 ```
-doichain-wallet-xt/
+doichain-wallet-xt-public/
 ├── wallet_gui.py           # Desktop GUI (CustomTkinter)
 ├── wallet_app.py           # CLI-Interface
 ├── wallet_gui.spec         # PyInstaller Build-Config
