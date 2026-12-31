@@ -21,7 +21,12 @@ datas = []
 # CustomTkinter (Themes, JSON-Dateien, Assets)
 import customtkinter
 ctk_path = os.path.dirname(customtkinter.__file__)
-datas.append((ctk_path, 'customtkinter'))
+# Nur die Assets: Der Quelltext steckt schon im Archiv
+datas.append((os.path.join(ctk_path, 'assets'), 'customtkinter/assets'))
+
+# Programmsymbol
+datas.append((os.path.join(PROJECT_ROOT, 'assets', 'doi-wallet.ico'), 'assets'))
+datas.append((os.path.join(PROJECT_ROOT, 'assets', 'doi-wallet.png'), 'assets'))
 
 # Beispiel-Config einbinden (falls vorhanden).
 # WICHTIG: NIEMALS die echte config.yaml bundeln – sie enthaelt API-Keys/Secrets!
@@ -105,6 +110,8 @@ hiddenimports = [
     'src.wallet.bip39_wordlist',
     'src.utils.tx_export',
     'openpyxl', 'et_xmlfile',
+    # v0.9.13
+    'src.ui', 'src.ui.theme', 'src.ui.bausteine',
 ]
 
 a = Analysis(
@@ -120,10 +127,16 @@ a = Analysis(
         'matplotlib', 'numpy', 'scipy', 'pandas',
         'tkinter.test', 'unittest', 'pytest',
         'IPython', 'notebook', 'jupyter',
+        'PIL._avif', 'PIL.AvifImagePlugin',  # 8 MB fuer ein ungenutztes Bildformat
     ],
     noarchive=False,
     optimize=0,
 )
+
+# Zeitzonen, Meldungen und Demobilder von Tcl/Tk nutzt das Programm nicht. Die
+# Onefile-EXE entpackt bei jedem Start alle Dateien, das waren rund 770 davon.
+_UNNOETIG = ('_tcl_data/tzdata/', '_tcl_data/msgs/', '_tk_data/msgs/', '_tk_data/images/')
+a.datas = [d for d in a.datas if not d[0].replace('\\', '/').startswith(_UNNOETIG)]
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
@@ -146,5 +159,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    # icon='assets/doi-wallet.ico',  # Aktivieren wenn Icon vorhanden
+    icon='assets/doi-wallet.ico',
 )

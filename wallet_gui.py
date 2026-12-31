@@ -14,10 +14,11 @@ https://github.com/neubuot/doichain-wallet-xt-public
 import os
 import sys
 import json
-import math
+import tkinter as tk
 import logging
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -29,7 +30,6 @@ logger = logging.getLogger(__name__)
 # QR-Code Support
 try:
     import qrcode
-    from PIL import Image, ImageTk
     HAS_QR = True
 except ImportError:
     HAS_QR = False
@@ -38,25 +38,60 @@ except ImportError:
 PROJECT_ROOT = Path(__file__).parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.wallet.wallet_manager import WalletManager
-from src.wallet.tron_crypto import validate_tron_address
-from src.wallet.crypto_utils import validate_address as validate_doi_address
+from src.ui import theme
+from src.ui.bausteine import (
+    Dialogfenster, RuhigesFenster, UmsatzListe, arbeitsflaeche, feld, karte, knopf, text, textfeld,
+    textfeld_setzen, umschalter,
+)
+from src.ui.theme import (
+    COLOR_ACCENT, COLOR_ACCENT_HOVER, COLOR_ACCENT_TEXT, COLOR_BG, COLOR_CARD, COLOR_ERROR,
+    COLOR_FIELD, COLOR_HOVER, COLOR_LINE, COLOR_SIDEBAR, COLOR_SUCCESS, COLOR_TEXT, COLOR_TEXT_DIM,
+    COLOR_WARNING, MONO, RADIUS_BUTTON, RADIUS_CARD, WAEHRUNGEN, logo, muenze, schrift, symbol,
+    zahl, zahl_genau, zahl_lesen,
+)
 
-# Ethereum-Validierung (optional)
-try:
+WalletManager = None  # setzt _lade_kern()
+_kern_faden = None
+
+
+def _lade_kern():
+    """
+    Laedt Wallet, Netzwerk und Export (zusammen gut eine Sekunde).
+
+    Beim Programmstart laeuft das neben der Oberflaeche her (_kern_im_hintergrund),
+    beim Import als Modul sofort.
+    """
+    global WalletManager, XTClient, tx_export, _verify_wordlist
+    global validate_tron_address, validate_doi_address, validate_eth_address
+    from src.wallet.tron_crypto import validate_tron_address
+    from src.wallet.crypto_utils import validate_address as validate_doi_address
     from src.wallet.eth_wallet import validate_eth_address
-    HAS_ETH = True
-except ImportError:
-    HAS_ETH = False
-    validate_eth_address = lambda addr: addr.startswith("0x") and len(addr) == 42
+    from src.wallet.bip39_wordlist import verify_wordlist as _verify_wordlist
+    try:
+        from src.exchange.xt_client import XTClient
+    except ImportError:
+        XTClient = None
+    from src.utils import tx_export
+    from src.wallet.wallet_manager import WalletManager
 
-try:
-    from src.exchange.xt_client import XTClient
-except ImportError:
-    XTClient = None
 
-from src.utils import tx_export
-from src.wallet.bip39_wordlist import verify_wordlist as _verify_wordlist
+def _kern_im_hintergrund():
+    """Startet _lade_kern(), waehrend das Fenster schon zu sehen ist."""
+    global _kern_faden
+    _kern_faden = threading.Thread(target=_lade_kern, daemon=True)
+    _kern_faden.start()
+
+
+def _kern_bereit():
+    """Wartet, bis der Kern geladen ist. Ladefehler werden hier sichtbar."""
+    if _kern_faden is not None:
+        _kern_faden.join()
+    if WalletManager is None:
+        _lade_kern()
+
+
+if __name__ != "__main__":
+    _lade_kern()
 
 
 def ensure_persistent_ca_bundle() -> Optional[str]:
@@ -109,34 +144,14 @@ def _ca_bundle_path() -> Optional[str]:
 # ──────────────────────────────────────────────
 
 APP_NAME = "DOI-Wallet-iX"
-APP_VERSION = "0.9.12"
+APP_VERSION = "0.9.13"
 COPYRIGHT = "© 2026 Ottmar Neuburger, WEBanizer AG"
 LICENSE_INFO = "Open Source – MIT License"
 GITHUB_URL = "https://github.com/neubuot/doichain-wallet-xt-public"
 WALLET_FILE = "wallet.dat"
 MAX_WALLET_SLOTS = 10
 
-# Farben (v0.9.5: leicht aufgehellt für moderneren Look, Palette bleibt vertraut)
-COLOR_BG = "#1e1e35"           # +Lift gegenüber #1a1a2e
-COLOR_SIDEBAR = "#1a2645"      # +Lift gegenüber #16213e
-COLOR_CARD = "#243352"         # +Lift gegenüber #1f2b47
-COLOR_ACCENT = "#0f969c"
-COLOR_ACCENT_HOVER = "#0db8a0"
-COLOR_SUCCESS = "#00d26a"
-COLOR_WARNING = "#f8d210"
-COLOR_ERROR = "#ff4757"
-COLOR_TEXT = "#e8e8e8"
-COLOR_TEXT_DIM = "#8892a4"
-COLOR_DOI = "#f7931a"
-COLOR_TRX = "#ff0013"
-COLOR_USDT = "#26a17b"
-COLOR_ETH = "#627eea"
-COLOR_WDOI = "#f7931a"  # Gleich wie DOI, da Wrapped Doichain
-
-# Eckenradien (v0.9.5: durchgehend etwas geschmeidiger)
-RADIUS_BUTTON = 10
-RADIUS_CARD = 14
-RADIUS_DIALOG = 12
+OK = "✓"  # vor Erfolgsmeldungen
 
 
 def _config_path() -> Path:
@@ -217,7 +232,7 @@ def setup_logging():
 # Eigener Passwort-Dialog (maskiert)
 # ──────────────────────────────────────────────
 
-class PasswordConfirmDialog(ctk.CTkToplevel):
+class PasswordConfirmDialog(Dialogfenster):
     """
     Passwort-Bestätigungs-Dialog mit maskierter Eingabe.
 
@@ -225,56 +240,23 @@ class PasswordConfirmDialog(ctk.CTkToplevel):
     """
 
     def __init__(self, parent, title: str, message: str, detail: str = ""):
-        super().__init__(parent)
-        self.title(title)
-        self.geometry("480x290")
-        self.resizable(False, False)
-        self.configure(fg_color=COLOR_BG)
-        self.transient(parent)
-        self.grab_set()
-
+        super().__init__(parent, title, 500)
         self._result = None
-
-        ctk.CTkLabel(
-            self, text=message,
-            font=ctk.CTkFont(size=13),
-            text_color=COLOR_TEXT,
-            wraplength=430,
-        ).pack(padx=20, pady=(20, 10))
+        self.kopf(title)
+        text(self, message, 13, justify="left", wraplength=444).pack(fill="x", padx=28, pady=(2, 8))
 
         if detail:
-            ctk.CTkLabel(
-                self, text=detail,
-                font=ctk.CTkFont(family="Consolas", size=15),
-                text_color=COLOR_WARNING,
-                wraplength=430,
-            ).pack(padx=20, pady=(0, 12))
+            kasten = ctk.CTkFrame(self, fg_color=COLOR_FIELD, corner_radius=RADIUS_BUTTON)
+            kasten.pack(fill="x", padx=28, pady=(2, 12))
+            ctk.CTkLabel(kasten, text=detail, font=(MONO, 16), text_color=COLOR_WARNING,
+                         wraplength=410).pack(padx=14, pady=12)
 
-        self._entry = ctk.CTkEntry(
-            self, show="●", width=300, height=38,
-            font=ctk.CTkFont(size=14),
-            placeholder_text="Passwort eingeben...",
-        )
-        self._entry.pack(padx=20)
+        text(self, "Wallet-Passwort", 12, farbe=COLOR_TEXT_DIM).pack(fill="x", padx=28)
+        self._entry = feld(self, show="●")
+        self._entry.pack(fill="x", padx=28, pady=(2, 0))
         self._entry.bind("<Return>", lambda e: self._confirm())
-
-        btn_frame = ctk.CTkFrame(self, fg_color="transparent")
-        btn_frame.pack(pady=15)
-
-        ctk.CTkButton(
-            btn_frame, text="Bestätigen", height=35, width=120,
-            fg_color=COLOR_ACCENT, hover_color=COLOR_ACCENT_HOVER,
-            command=self._confirm,
-        ).pack(side="left", padx=5)
-
-        ctk.CTkButton(
-            btn_frame, text="Abbrechen", height=35, width=120,
-            fg_color=COLOR_CARD, hover_color="#2a3a5c",
-            command=self._cancel,
-        ).pack(side="left", padx=5)
-
-        self.protocol("WM_DELETE_WINDOW", self._cancel)
-        self.after(100, self._entry.focus_set)
+        self.knopfzeile(("Abbrechen", self._cancel, "neben"), ("Bestätigen", self._confirm, "haupt"))
+        self.fertig(self._entry)
 
     def _confirm(self):
         self._result = self._entry.get()
@@ -284,6 +266,8 @@ class PasswordConfirmDialog(ctk.CTkToplevel):
         self._result = None
         self.destroy()
 
+    abbrechen = _cancel
+
     def get_input(self):
         self.wait_window()
         return self._result
@@ -292,21 +276,6 @@ class PasswordConfirmDialog(ctk.CTkToplevel):
 # ──────────────────────────────────────────────
 # Hilfsfunktionen
 # ──────────────────────────────────────────────
-
-def format_doi(amount):
-    return f"{amount:.8f}"
-
-def format_trx(amount):
-    return f"{amount:.6f}"
-
-def format_usdt(amount):
-    return f"{amount:.2f}"
-
-def format_eth(amount):
-    return f"{amount:.6f}"
-
-def format_wdoi(amount):
-    return f"{amount:.4f}"
 
 def shorten_addr(addr, n=8):
     if len(addr) <= n * 2 + 3:
@@ -322,275 +291,329 @@ def group_addr(addr):
 # Startup Dialog
 # ──────────────────────────────────────────────
 
-class StartupDialog(ctk.CTkToplevel):
-    """Dialog zum Erstellen/Wiederherstellen/Laden eines Wallets."""
+class Hintergrunddialog(Dialogfenster):
+    """
+    Dialog, der seine Arbeit in einem eigenen Thread erledigt.
 
-    def __init__(self, parent):
-        super().__init__(parent)
-        self.title(f"{APP_NAME} – Start")
-        self.geometry("520x750")
-        self.resizable(False, False)
-        self.configure(fg_color=COLOR_BG)
-        self.transient(parent)
-        self.grab_set()
+    Das Entschluesseln dauert absichtlich rund eine Sekunde (scrypt). So bleibt
+    das Fenster dabei bedienbar, und ein Fehler steht im selben Dialog.
+    """
 
-        self.result = None  # ("create"|"restore"|"load", data)
+    _beschaeftigt = False
 
-        # Header
-        ctk.CTkLabel(
-            self, text="🔗 DOI-Wallet-iX",
-            font=ctk.CTkFont(size=28, weight="bold"),
-            text_color=COLOR_ACCENT,
-        ).pack(pady=(30, 5))
+    def ausfuehren(self, arbeit, knopf_, wartetext, fehlerfeld, danach):
+        """arbeit() im Thread, danach(ergebnis) im Fenster, Fehler ins fehlerfeld."""
+        if self._beschaeftigt:
+            return
+        self._beschaeftigt = True
+        vorher = knopf_.cget("text")
+        knopf_.configure(state="disabled", text=wartetext)
+        fehlerfeld.configure(text="")
+        ergebnis = {}
 
-        ctk.CTkLabel(
-            self, text="Multi-Chain Wallet · DOI · TRX · USDT · ETH · wDOI",
-            font=ctk.CTkFont(size=13),
-            text_color=COLOR_TEXT_DIM,
-        ).pack(pady=(0, 25))
+        def _lauf():
+            try:
+                ergebnis["wert"] = arbeit()
+            except Exception as e:
+                logger.debug("Wallet nicht geoeffnet: %s", type(e).__name__)
+                ergebnis["fehler"] = str(e) or type(e).__name__
 
-        # Buttons
-        btn_frame = ctk.CTkFrame(self, fg_color="transparent")
-        btn_frame.pack(fill="x", padx=50)
+        faden = threading.Thread(target=_lauf, daemon=True)
+        faden.start()
 
-        # Wallet.dat auto-detect
-        wallet_exists = Path(WALLET_FILE).exists()
+        def _warten():
+            if faden.is_alive():
+                self.after(30, _warten)
+                return
+            self._beschaeftigt = False
+            if "fehler" in ergebnis:
+                knopf_.configure(state="normal", text=vorher)
+                fehlerfeld.configure(text=ergebnis["fehler"])
+            else:
+                danach(ergebnis["wert"])
 
-        if wallet_exists:
-            ctk.CTkButton(
-                btn_frame,
-                text="🔓  Wallet öffnen (wallet.dat)",
-                font=ctk.CTkFont(size=16, weight="bold"),
-                height=50,
-                fg_color=COLOR_ACCENT,
-                hover_color=COLOR_ACCENT_HOVER,
-                command=self._load_existing,
-            ).pack(fill="x", pady=(0, 12))
+        self.after(30, _warten)
 
-        ctk.CTkButton(
-            btn_frame,
-            text="✨  Neues Wallet erstellen",
-            font=ctk.CTkFont(size=15),
-            height=45,
-            fg_color=COLOR_CARD,
-            hover_color="#2a3a5c",
-            border_width=1,
-            border_color=COLOR_ACCENT,
-            command=self._create_new,
-        ).pack(fill="x", pady=(0, 10))
 
-        ctk.CTkButton(
-            btn_frame,
-            text="📥  Wallet wiederherstellen (Seed)",
-            font=ctk.CTkFont(size=15),
-            height=45,
-            fg_color=COLOR_CARD,
-            hover_color="#2a3a5c",
-            border_width=1,
-            border_color=COLOR_ACCENT,
-            command=self._restore_seed,
-        ).pack(fill="x", pady=(0, 10))
+class StartupDialog(Hintergrunddialog):
+    """
+    Dialog zum Erstellen, Wiederherstellen und Öffnen eines Wallets.
 
-        ctk.CTkButton(
-            btn_frame,
-            text="📂  Andere Datei laden...",
-            font=ctk.CTkFont(size=14),
-            height=40,
-            fg_color="transparent",
-            hover_color="#2a3a5c",
-            text_color=COLOR_TEXT_DIM,
-            command=self._load_file,
-        ).pack(fill="x", pady=(0, 10))
+    herstellen(action, data) legt das Wallet an und laeuft im Hintergrund.
+    datei: bekannte Wallet-Datei. direkt: gleich nach ihrem Passwort fragen.
+    """
 
-        # Footer
-        ctk.CTkLabel(
-            self, text=f"{COPYRIGHT}\n{LICENSE_INFO}",
-            font=ctk.CTkFont(size=11),
-            text_color=COLOR_TEXT_DIM,
-        ).pack(side="bottom", pady=5)
+    def __init__(self, parent, herstellen, datei=None, direkt=False):
+        super().__init__(parent, f"{APP_NAME} – Start", 480)
+        self.result = None  # Rueckgabe von herstellen()
+        self._herstellen = herstellen
+        self._pending_action = self._pending_path = None
+        self._datei = datei
 
-        # Passwort-Eingabefeld (versteckt, wird bei Bedarf angezeigt)
-        self._pw_frame = ctk.CTkFrame(self, fg_color="transparent")
-        self._pw_label = ctk.CTkLabel(
-            self._pw_frame, text="", font=ctk.CTkFont(size=13),
-            text_color=COLOR_TEXT,
-        )
-        self._pw_label.pack(pady=(5, 5))
-        self._pw_entry = ctk.CTkEntry(
-            self._pw_frame, show="●", width=300, height=38,
-            font=ctk.CTkFont(size=14),
-            placeholder_text="Passwort (min. 8 Zeichen)",
-        )
-        self._pw_entry.pack(pady=(0, 5))
-        self._pw_entry.bind("<Return>", lambda e: self._pw_confirm())
-        self._pw_confirm_btn = ctk.CTkButton(
-            self._pw_frame, text="Bestätigen", height=35,
-            fg_color=COLOR_ACCENT, hover_color=COLOR_ACCENT_HOVER,
-            command=self._pw_confirm,
-        )
-        self._pw_confirm_btn.pack(pady=(0, 5))
-        self._pw_error = ctk.CTkLabel(
-            self._pw_frame, text="", font=ctk.CTkFont(size=12),
-            text_color=COLOR_ERROR,
-        )
-        self._pw_error.pack()
+        self._wahl = ctk.CTkFrame(self, fg_color="transparent")
+        self._baue_wahl(self._wahl)
+        self._eingabe = ctk.CTkFrame(self, fg_color="transparent")
+        self._baue_eingabe(self._eingabe)
 
-        # Seed-Eingabe (versteckt)
-        self._seed_frame = ctk.CTkFrame(self, fg_color="transparent")
-        ctk.CTkLabel(
-            self._seed_frame, text="24-Wort Seed-Phrase eingeben:",
-            font=ctk.CTkFont(size=13), text_color=COLOR_TEXT,
-        ).pack(pady=(5, 5))
+        self._wahl.pack(fill="both", expand=True)
+        self.fertig()
+        if direkt:
+            self._load_existing()
+
+    def _baue_wahl(self, f):
+        ctk.CTkLabel(f, text="", image=logo(64)).pack(pady=(30, 10))
+        ctk.CTkLabel(f, text=APP_NAME, font=schrift(24, True), text_color=COLOR_TEXT).pack()
+        ctk.CTkLabel(f, text="Ein Wallet für DOI, TRX, USDT, ETH und wDOI",
+                     font=schrift(13), text_color=COLOR_TEXT_DIM).pack(pady=(2, 20))
+        if self._datei:
+            knopf(f, f"{Path(self._datei).name} öffnen", self._load_existing, "haupt", "offen",
+                  46).pack(fill="x", padx=36, pady=(0, 10))
+        art = "neben" if self._datei else "haupt"
+        for beschriftung, befehl, bild in (
+                ("Neues Wallet erstellen", self._create_new, "neu"),
+                ("Mit Seed-Wörtern wiederherstellen", self._restore_seed, "wieder"),
+                ("Andere Wallet-Datei öffnen", self._load_file, "ordner")):
+            knopf(f, beschriftung, befehl, art, bild, 46).pack(fill="x", padx=36, pady=(0, 10))
+            art = "neben"
+        ctk.CTkLabel(f, text=f"{COPYRIGHT}\n{LICENSE_INFO}", font=schrift(11),
+                     text_color=COLOR_TEXT_DIM).pack(pady=(10, 18))
+
+    def _baue_eingabe(self, f):
+        knopf(f, "Zurück", self._zurueck, "still", "zurueck", 32, width=96,
+              anchor="w").pack(anchor="w", padx=20, pady=(16, 4))
+        self._pw_label = text(f, "", 20, True)
+        self._pw_label.pack(fill="x", padx=36)
+        self._pw_hinweis = text(f, "", 13, farbe=COLOR_TEXT_DIM, justify="left", wraplength=408)
+        self._pw_hinweis.pack(fill="x", padx=36, pady=(2, 12))
+
+        self._seed_frame = ctk.CTkFrame(f, fg_color="transparent")
+        text(self._seed_frame, "Seed-Wörter, durch Leerzeichen getrennt", 12,
+             farbe=COLOR_TEXT_DIM).pack(fill="x")
         self._seed_entry = ctk.CTkTextbox(
-            self._seed_frame, width=380, height=80,
-            font=ctk.CTkFont(size=13),
-        )
-        self._seed_entry.pack(pady=(0, 5))
+            self._seed_frame, height=96, font=(MONO, 14), fg_color=COLOR_FIELD, wrap="word",
+            text_color=COLOR_TEXT,
+            border_width=1, border_color=COLOR_LINE, corner_radius=RADIUS_BUTTON)
+        self._seed_entry.pack(fill="x", pady=(2, 10))
+        self._seed_entry.bind("<Tab>", lambda e: (self._pw_entry.focus_set(), "break")[1])
 
-        self._pending_action = None
-        self._pending_path = None
+        self._pw_frame = ctk.CTkFrame(f, fg_color="transparent")
+        self._pw_frame.pack(fill="x", padx=36)
+        self._pw_name = text(self._pw_frame, "Passwort", 12, farbe=COLOR_TEXT_DIM)
+        self._pw_name.pack(fill="x")
+        self._pw_entry = feld(self._pw_frame, show="●")
+        self._pw_entry.pack(fill="x", pady=(2, 10))
+        self._pw_entry.bind("<Return>", lambda e: self._pw_confirm())
 
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.after(100, self._pw_entry.focus_set)
+        self._pw2_frame = ctk.CTkFrame(self._pw_frame, fg_color="transparent")
+        text(self._pw2_frame, "Passwort wiederholen", 12, farbe=COLOR_TEXT_DIM).pack(fill="x")
+        self._pw2_entry = feld(self._pw2_frame, show="●")
+        self._pw2_entry.pack(fill="x", pady=(2, 10))
+        self._pw2_entry.bind("<Return>", lambda e: self._pw_confirm())
 
-    def _show_password(self, action, label_text, path=None):
-        """Zeigt das Passwort-Feld an."""
-        self._pending_action = action
-        self._pending_path = path
-        self._pw_label.configure(text=label_text)
+        self._pw_error = text(f, "", 13, farbe=COLOR_ERROR, justify="left", wraplength=408)
+        self._pw_error.pack(fill="x", padx=36)
+        self._pw_confirm_btn = knopf(f, "", self._pw_confirm, "haupt", hoehe=44)
+        self._pw_confirm_btn.pack(fill="x", padx=36, pady=(8, 26))
+
+    _TEXTE = {
+        # Aktion: (Ueberschrift, Hinweis, Knopf)
+        "create": ("Neues Wallet", "Vergib ein Passwort mit mindestens 8 Zeichen. Es schützt die "
+                   "Wallet-Datei auf diesem PC. Danach siehst du deine 24 Seed-Wörter.",
+                   "Wallet erstellen"),
+        "restore": ("Wallet wiederherstellen", "Gib deine 12, 18 oder 24 Seed-Wörter ein und "
+                    "vergib ein neues Passwort für diesen PC.", "Wiederherstellen"),
+        "load": ("Wallet öffnen", "", "Öffnen"),
+    }
+
+    def _show_password(self, action, path=None):
+        """Zeigt die Eingabe für die gewählte Aktion."""
+        self._pending_action, self._pending_path = action, path
+        titel, hinweis, beschriftung = self._TEXTE[action]
+        self._pw_label.configure(text=titel)
+        self._pw_hinweis.configure(text=hinweis or f"Datei: {path}")
+        self._pw_confirm_btn.configure(text=beschriftung)
         self._pw_error.configure(text="")
         self._pw_entry.delete(0, "end")
-
+        self._pw2_entry.delete(0, "end")
         if action == "restore":
-            self._seed_frame.pack(fill="x", padx=50)
+            self._seed_frame.pack(fill="x", padx=36, before=self._pw_frame)
         else:
             self._seed_frame.pack_forget()
+        if action == "load":
+            self._pw2_frame.pack_forget()
+        else:
+            self._pw2_frame.pack(fill="x")
+        self._wahl.pack_forget()
+        self._eingabe.pack(fill="both", expand=True)
+        self.fertig(self._seed_entry if action == "restore" else self._pw_entry)
 
-        self._pw_frame.pack(fill="x", padx=50)
-        self._pw_entry.focus_set()
+    def _zurueck(self):
+        if not self._beschaeftigt:
+            self._eingabe.pack_forget()
+            self._wahl.pack(fill="both", expand=True)
+            self.fertig()
 
     def _pw_confirm(self):
-        """Passwort bestätigen und Aktion ausführen."""
-        password = self._pw_entry.get()
-        if len(password) < 8:
-            self._pw_error.configure(text="Passwort muss min. 8 Zeichen haben!")
+        """Eingaben prüfen und das Wallet im Hintergrund öffnen oder anlegen."""
+        password, action = self._pw_entry.get(), self._pending_action
+        data = {"password": password, "path": self._pending_path}
+        fehler = None
+        if action == "load":
+            if not password:
+                fehler = "Bitte das Passwort eingeben."
+        elif len(password) < 8:
+            fehler = "Das Passwort braucht mindestens 8 Zeichen."
+        elif password != self._pw2_entry.get():
+            fehler = "Die beiden Passwörter sind verschieden."
+        if action == "restore":
+            woerter = self._seed_entry.get("1.0", "end").lower().split()
+            data["mnemonic"] = " ".join(woerter)
+            if len(woerter) not in (12, 18, 24):
+                fehler = f"Es müssen 12, 18 oder 24 Wörter sein, eingegeben sind {len(woerter)}."
+        if fehler:
+            self._pw_error.configure(text=fehler)
             return
 
-        if self._pending_action == "create":
-            self.result = ("create", {"password": password})
-        elif self._pending_action == "restore":
-            seed = self._seed_entry.get("1.0", "end").strip()
-            words = seed.split()
-            if len(words) not in (12, 18, 24):
-                self._pw_error.configure(text="Seed muss 12, 18 oder 24 Wörter haben!")
-                return
-            self.result = ("restore", {"password": password, "mnemonic": seed})
-        elif self._pending_action == "load":
-            self.result = ("load", {"password": password, "path": self._pending_path})
+        def _danach(ergebnis):
+            self.result = ergebnis
+            self.destroy()
 
-        self.destroy()
+        self.ausfuehren(lambda: self._herstellen(action, data), self._pw_confirm_btn,
+                        "Einen Moment …", self._pw_error, _danach)
 
     def _create_new(self):
-        self._show_password("create", "Passwort für das neue Wallet:")
+        self._show_password("create")
 
     def _restore_seed(self):
-        self._show_password("restore", "Passwort für das wiederhergestellte Wallet:")
+        self._show_password("restore")
 
     def _load_existing(self):
-        self._show_password("load", f"Passwort für {WALLET_FILE}:", WALLET_FILE)
+        self._show_password("load", self._datei)
 
     def _load_file(self):
         from tkinter import filedialog
         path = filedialog.askopenfilename(
-            title="Wallet-Datei auswählen",
+            parent=self, title="Wallet-Datei auswählen",
             filetypes=[("Wallet", "*.dat *.wallet"), ("Alle", "*.*")],
         )
         if path:
-            self._show_password("load", f"Passwort für {Path(path).name}:", path)
+            self._show_password("load", path)
 
-    def _on_close(self):
-        self.result = None
-        self.destroy()
+    def abbrechen(self):
+        if not self._beschaeftigt:
+            self.result = None
+            self.destroy()
+
+
+class EntsperrDialog(Hintergrunddialog):
+    """
+    Passwort eines beim letzten Mal geöffneten Wallets abfragen.
+
+    ergebnis: "offen", "weiter" (uebersprungen) oder "anderes" (Startdialog).
+    """
+
+    def __init__(self, parent, name, datei, oeffnen, mehrere=False):
+        super().__init__(parent, f"{APP_NAME} – {name}", 440)
+        self.ergebnis, self.fuer_alle, self.passwort = "weiter", False, None
+        self._oeffnen = oeffnen
+        ctk.CTkLabel(self, text="", image=logo(52)).pack(pady=(26, 8))
+        ctk.CTkLabel(self, text=f"{name} öffnen", font=schrift(20, True),
+                     text_color=COLOR_TEXT).pack()
+        ctk.CTkLabel(self, text=str(datei), font=schrift(12), text_color=COLOR_TEXT_DIM,
+                     wraplength=380).pack(pady=(0, 14))
+        self._entry = feld(self, "Passwort", show="●", hoehe=42)
+        self._entry.pack(fill="x", padx=32)
+        self._entry.bind("<Return>", lambda e: self._bestaetigen())
+        self._alle = ctk.BooleanVar(value=False)
+        if mehrere:
+            ctk.CTkCheckBox(
+                self, text="Dasselbe Passwort für die weiteren Wallets verwenden",
+                variable=self._alle, font=schrift(12), text_color=COLOR_TEXT, checkbox_width=20,
+                checkbox_height=20, fg_color=COLOR_ACCENT, hover_color=COLOR_ACCENT_HOVER,
+                border_color=COLOR_TEXT_DIM, border_width=2).pack(anchor="w", padx=32, pady=(12, 0))
+        self._fehler = text(self, "", 13, farbe=COLOR_ERROR, justify="left", wraplength=376)
+        self._fehler.pack(fill="x", padx=32, pady=(4, 0))
+        self._knopf = knopf(self, "Öffnen", self._bestaetigen, "haupt", hoehe=44)
+        self._knopf.pack(fill="x", padx=32, pady=(4, 8))
+        unten = ctk.CTkFrame(self, fg_color="transparent")
+        unten.pack(fill="x", padx=32, pady=(0, 18))
+        knopf(unten, "Anderes Wallet", lambda: self._ende("anderes"), "still",
+              width=130).pack(side="left")
+        knopf(unten, "Überspringen", lambda: self._ende("weiter"), "still",
+              width=130).pack(side="right")
+        self.fertig(self._entry)
+
+    def _bestaetigen(self):
+        pw = self._entry.get()
+        if not pw:
+            self._fehler.configure(text="Bitte das Passwort eingeben.")
+            return
+
+        def _danach(_):
+            self.passwort, self.fuer_alle = pw, bool(self._alle.get())
+            self._ende("offen")
+
+        self.ausfuehren(lambda: self._oeffnen(pw), self._knopf, "Wird geöffnet …",
+                        self._fehler, _danach)
+
+    def _ende(self, ergebnis):
+        if not self._beschaeftigt:
+            self.ergebnis = ergebnis
+            self.destroy()
+
+    def abbrechen(self):
+        self._ende("weiter")
 
 
 # ──────────────────────────────────────────────
 # Seed-Anzeige Dialog
 # ──────────────────────────────────────────────
 
-class SeedDialog(ctk.CTkToplevel):
+class SeedDialog(Dialogfenster):
     """Zeigt die Seed-Phrase nach dem Erstellen an."""
 
     def __init__(self, parent, mnemonic: str):
-        super().__init__(parent)
-        self.title("⚠️ Seed-Phrase sichern!")
-        self.geometry("550x480")
-        self.resizable(False, False)
-        self.configure(fg_color=COLOR_BG)
-        self.transient(parent)
-        self.grab_set()
-
-        ctk.CTkLabel(
-            self, text="⚠️  Seed-Phrase sichern!",
-            font=ctk.CTkFont(size=22, weight="bold"),
-            text_color=COLOR_WARNING,
-        ).pack(pady=(25, 10))
-
-        ctk.CTkLabel(
-            self, text="Schreibe diese 24 Wörter auf und bewahre sie sicher auf.\n"
-                       "Sie sind der einzige Weg, dein Wallet wiederherzustellen!",
-            font=ctk.CTkFont(size=13),
-            text_color=COLOR_TEXT,
-            wraplength=450,
-        ).pack(pady=(0, 15))
-
-        # Seed Wörter als Grid
+        super().__init__(parent, "Seed-Wörter sichern", 580)
         words = mnemonic.split()
-        seed_frame = ctk.CTkFrame(self, fg_color=COLOR_CARD, corner_radius=12)
-        seed_frame.pack(padx=30, fill="x")
-
+        self.kopf("Deine Seed-Wörter",
+                  f"Schreibe diese {len(words)} Wörter in dieser Reihenfolge auf Papier. Nur damit "
+                  "kannst du dein Wallet wiederherstellen, wenn der PC oder das Passwort weg ist.")
+        raster = ctk.CTkFrame(self, fg_color=COLOR_CARD, corner_radius=RADIUS_CARD)
+        raster.pack(padx=28, fill="x")
         for i, word in enumerate(words):
             row, col = divmod(i, 4)
-            label = ctk.CTkLabel(
-                seed_frame,
-                text=f"{i+1:2d}. {word}",
-                font=ctk.CTkFont(family="Consolas", size=14),
-                text_color=COLOR_TEXT,
-                anchor="w",
-            )
-            label.grid(row=row, column=col, padx=12, pady=4, sticky="w")
-
-        seed_frame.grid_columnconfigure((0, 1, 2, 3), weight=1)
-
-        ctk.CTkLabel(
-            self,
-            text="❌ Niemals digital speichern oder teilen!",
-            font=ctk.CTkFont(size=12, weight="bold"),
-            text_color=COLOR_ERROR,
-        ).pack(pady=(15, 10))
-
-        ctk.CTkButton(
-            self, text="✅  Ich habe die Seed-Phrase gesichert",
-            height=42, font=ctk.CTkFont(size=14, weight="bold"),
-            fg_color=COLOR_ACCENT, hover_color=COLOR_ACCENT_HOVER,
-            command=self.destroy,
-        ).pack(pady=(5, 20))
-
-        self.protocol("WM_DELETE_WINDOW", self.destroy)
+            text(raster, f"{i+1:2d}  {word}", farbe=COLOR_TEXT).grid(
+                row=row, column=col, padx=12, pady=4, sticky="w")
+        for kind in raster.winfo_children():
+            kind.configure(font=(MONO, 14))
+        raster.grid_columnconfigure((0, 1, 2, 3), weight=1)
+        text(self, "Nicht fotografieren, nicht speichern und niemandem zeigen. Wer die Wörter "
+                   "kennt, hat Zugriff auf dein Geld.", 13, farbe=COLOR_WARNING, justify="left",
+             wraplength=520).pack(fill="x", padx=28, pady=(12, 0))
+        self.knopfzeile(("Ich habe die Wörter aufgeschrieben", self.destroy, "haupt"))
+        self.fertig()
 
 
 # ──────────────────────────────────────────────
 # Hauptfenster
 # ──────────────────────────────────────────────
 
-class WalletApp(ctk.CTk):
+class WalletApp(RuhigesFenster, ctk.CTk):
     """Hauptfenster der Wallet-Anwendung."""
 
     def __init__(self):
         super().__init__()
+        tk.Wm.withdraw(self)  # mainloop() zeigt es, sobald alles aufgebaut ist
         self.title(APP_NAME)
-        self.geometry("900x680")
-        self.minsize(800, 620)
+        # Auf kleinen Bildschirmen niedriger, damit unten nichts verschwindet
+        _, oben, _, unten = arbeitsflaeche(self)
+        hoehe = int(min(720, (unten - oben) / self._get_window_scaling() - Dialogfenster.TITEL))
+        self.geometry(f"1000x{max(hoehe, 600)}")
+        self.minsize(860, 600)
         self.configure(fg_color=COLOR_BG)
+        theme.zuruecksetzen()
+        self.after(10, lambda: theme.fenstersymbol(self))
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self.wm: Optional[WalletManager] = None
         self.xt: Optional[XTClient] = None
@@ -644,6 +667,15 @@ class WalletApp(ctk.CTk):
         # Verzoegerter Einzelklick auf Wallet-Tabs (Doppelklick = Umbenennen)
         self._tab_click_after_id = None
 
+        # Anzeige
+        self._gezeigt = None          # Seite, die gerade zu sehen ist
+        self._tab_ansicht = None      # zuletzt gezeichneter Stand der Wallet-Leiste
+        self._meldung_label = self._meldung_id = None
+        self._hist_data = {}          # {chain: [tx, ...]}
+        self._hist_status_text = ""
+        self._recv_adressen, self._recv_doi_index = {}, 0
+        self._qr_speicher = {}
+
         # Killer Features
         self._tx_notes = {}       # {tx_hash: "notiz"}
         self._daily_limit_eur = 0  # 0 = kein Limit
@@ -656,213 +688,183 @@ class WalletApp(ctk.CTk):
         self._build_sidebar()
         self._build_content_area()
         self._build_wallet_tabs()
-        self._build_footer()
 
-        # Seiten
-        self._pages = {}
-        self._create_pages()
+        # Seiten: die erste sofort, die uebrigen, sobald das Fenster steht
+        self._pages, self._felder = {}, {}
         self._show_page("dashboard")
+        self.after(600, self._seiten_vorbereiten)
 
         # Startup
-        self.after(200, self._startup)
+        self.after(50, self._startup)
 
     # ──────────────────────────────────────
     # Layout
     # ──────────────────────────────────────
 
     def _build_sidebar(self):
-        """Sidebar mit Navigation."""
-        self.sidebar = ctk.CTkFrame(self, width=200, fg_color=COLOR_SIDEBAR, corner_radius=0)
+        """Seitenleiste mit Navigation und Verbindungsstatus."""
+        self.sidebar = ctk.CTkFrame(self, width=212, fg_color=COLOR_SIDEBAR, corner_radius=0)
         self.sidebar.pack(side="left", fill="y")
         self.sidebar.pack_propagate(False)
 
-        # Logo
-        ctk.CTkLabel(
-            self.sidebar, text="🔗",
-            font=ctk.CTkFont(size=36),
-        ).pack(pady=(20, 2))
-        ctk.CTkLabel(
-            self.sidebar, text="Doichain",
-            font=ctk.CTkFont(size=18, weight="bold"),
-            text_color=COLOR_ACCENT,
-        ).pack()
-        ctk.CTkLabel(
-            self.sidebar, text=f"Wallet-iX  v{APP_VERSION}",
-            font=ctk.CTkFont(size=12),
-            text_color=COLOR_TEXT_DIM,
-        ).pack(pady=(0, 4))
-        ctk.CTkLabel(
-            self.sidebar, text="⚠ Beta – nur kleine Beträge!",
-            font=ctk.CTkFont(size=10),
-            text_color=COLOR_WARNING,
-        ).pack(pady=(0, 16))
+        kopf = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        kopf.pack(fill="x", padx=16, pady=(18, 18))
+        ctk.CTkLabel(kopf, text="", image=logo(38)).pack(side="left", padx=(0, 10))
+        text(kopf, APP_NAME, 15, True, height=20).pack(anchor="w")
+        text(kopf, f"Version {APP_VERSION} Beta", 11, farbe=COLOR_TEXT_DIM, height=16).pack(anchor="w")
 
-        # Nav-Buttons
+        # Navigation: (Seite, Beschriftung, Symbol)
         self._nav_buttons = {}
-        nav_items = [
-            ("dashboard", "📊  Dashboard"),
-            ("send", "📤  Senden"),
-            ("receive", "📥  Empfangen"),
-            ("history", "📜  Transaktionen"),
-            ("exchange", "📈  Exchange"),
-            ("settings", "⚙️  Einstellungen"),
-        ]
-
-        for page_id, label in nav_items:
+        self._nav_bilder = {}
+        for page_id, label, bild in (
+                ("dashboard", "Übersicht", "start"), ("send", "Senden", "senden"),
+                ("receive", "Empfangen", "empfangen"), ("history", "Transaktionen", "liste"),
+                ("exchange", "Börse", "boerse"), ("settings", "Einstellungen", "einstellungen")):
+            self._nav_bilder[page_id] = (symbol(bild, 18, COLOR_TEXT_DIM), symbol(bild, 18, COLOR_ACCENT_TEXT))
             btn = ctk.CTkButton(
-                self.sidebar, text=label,
-                font=ctk.CTkFont(size=14),
-                height=40, anchor="w",
-                fg_color="transparent",
-                hover_color="#283e60",
-                text_color=COLOR_TEXT,
-                corner_radius=RADIUS_BUTTON,
-                command=lambda p=page_id: self._show_page(p),
-            )
-            btn.pack(fill="x", padx=10, pady=2)
+                self.sidebar, text="  " + label, font=schrift(14), height=42, anchor="w",
+                image=self._nav_bilder[page_id][0], fg_color="transparent",
+                hover_color=COLOR_HOVER, text_color=COLOR_TEXT_DIM, corner_radius=RADIUS_BUTTON,
+                command=lambda p=page_id: self._show_page(p))
+            btn.pack(fill="x", padx=10, pady=1)
             self._nav_buttons[page_id] = btn
 
-        # Schliessen-Button ganz unten
-        ctk.CTkButton(
-            self.sidebar, text="🚪  Beenden",
-            font=ctk.CTkFont(size=14),
-            height=40, anchor="w",
-            fg_color="transparent",
-            hover_color="#5c1a1a",
-            text_color=COLOR_TEXT_DIM,
-            corner_radius=RADIUS_BUTTON,
-            command=self._on_close,
-        ).pack(side="bottom", fill="x", padx=10, pady=(0, 10))
+        for label, bild, befehl in (("Beenden", "aus", self._on_close),
+                                    ("Info", "info", self._show_info_dialog)):
+            knopf(self.sidebar, "  " + label, befehl, "still", bild, 34, anchor="w").pack(
+                side="bottom", fill="x", padx=10, pady=(0, 10 if befehl == self._on_close else 0))
 
-        # Info-Button direkt darüber – öffnet Dialog, keine Seitennavigation
-        ctk.CTkButton(
-            self.sidebar, text="ℹ️  Info",
-            font=ctk.CTkFont(size=14),
-            height=40, anchor="w",
-            fg_color="transparent",
-            hover_color="#283e60",
-            text_color=COLOR_TEXT_DIM,
-            corner_radius=RADIUS_BUTTON,
-            command=self._show_info_dialog,
-        ).pack(side="bottom", fill="x", padx=10, pady=(0, 2))
+        # Verbindungen: ein Punkt je Netzwerk, darunter eine kurze Meldung
+        netz = ctk.CTkFrame(self.sidebar, fg_color="transparent")
+        netz.pack(side="bottom", fill="x", padx=20, pady=(0, 8))
+        self.conn_label = text(netz, "Verbinde …", 11, farbe=COLOR_TEXT_DIM, height=18)
+        self.conn_label.pack(fill="x")
+        reihe = ctk.CTkFrame(netz, fg_color="transparent")
+        reihe.pack(fill="x")
+        self._netzpunkte = {}
+        for name in ("DOI", "Tron", "ETH"):
+            punkt = text(reihe, "●", 15, farbe=COLOR_LINE, height=18, width=12)
+            punkt.pack(side="left")
+            text(reihe, name, 11, farbe=COLOR_TEXT_DIM, height=18).pack(side="left", padx=(3, 10))
+            self._netzpunkte[name] = punkt
+        text(self.sidebar, "Beta: nur kleine Beträge", 11, farbe=COLOR_WARNING,
+             height=18).pack(side="bottom", fill="x", padx=20, pady=(0, 4))
 
     def _build_content_area(self):
-        """Hauptinhalt mit Platz fuer Tab-Leiste."""
-        self._right_panel = ctk.CTkFrame(self, fg_color="transparent")
-        self._right_panel.pack(side="left", fill="both", expand=True, padx=0, pady=0)
+        """Hauptinhalt mit Platz fuer die Wallet-Leiste."""
+        self._right_panel = ctk.CTkFrame(self, fg_color="transparent", corner_radius=0)
+        self._right_panel.pack(side="left", fill="both", expand=True)
+        self.content = ctk.CTkFrame(self._right_panel, fg_color="transparent", corner_radius=0)
+        self.content.pack(side="top", fill="both", expand=True)
 
-        # Content-Bereich (unterhalb der Tabs)
-        self.content = ctk.CTkFrame(self._right_panel, fg_color="transparent")
-        self.content.pack(side="top", fill="both", expand=True, padx=0, pady=0)
+    def _meldung(self, inhalt, farbe=COLOR_SUCCESS):
+        """Kurze Einblendung unten im Fenster, verschwindet von selbst."""
+        if self._meldung_id is not None:
+            self.after_cancel(self._meldung_id)
+        if self._meldung_label is None:
+            self._meldung_label = ctk.CTkLabel(
+                self, font=schrift(13, True), fg_color=COLOR_HOVER, corner_radius=RADIUS_BUTTON,
+                height=38, padx=18)
+        self._meldung_label.configure(text=inhalt, text_color=farbe)
+        self._meldung_label.place(in_=self._right_panel, relx=.5, rely=.97, anchor="s")
+        self._meldung_label.lift()
 
-    def _build_footer(self):
-        """Statusleiste."""
-        self.footer = ctk.CTkFrame(self.content, height=28, fg_color=COLOR_SIDEBAR, corner_radius=0)
-        self.footer.pack(side="bottom", fill="x")
-        self.footer.pack_propagate(False)
+        def _weg():
+            self._meldung_id = None
+            self._meldung_label.place_forget()
+        self._meldung_id = self.after(2200, _weg)
 
-        self.status_label = ctk.CTkLabel(
-            self.footer, text=f"{COPYRIGHT} · {LICENSE_INFO}",
-            font=ctk.CTkFont(size=10),
-            text_color=COLOR_TEXT_DIM,
-        )
-        self.status_label.pack(side="left", padx=10)
-
-        self.conn_label = ctk.CTkLabel(
-            self.footer, text="⏳ Verbinde...",
-            font=ctk.CTkFont(size=10),
-            text_color=COLOR_TEXT_DIM,
-        )
-        self.conn_label.pack(side="right", padx=10)
-
+    def _zeige_verbindung(self):
+        """Punkte in der Seitenleiste: gruen verbunden, rot getrennt."""
+        stand = {"DOI": self._doi_connected, "Tron": bool(self.wm and self.wm.tron),
+                 # _connected statt is_connected: das fragt den Server und haelt das Fenster an
+                 "ETH": bool(self.wm and self.wm.eth and getattr(self.wm.eth, "_connected", False))}
+        for name, verbunden in stand.items():
+            self._netzpunkte[name].configure(text_color=COLOR_SUCCESS if verbunden else COLOR_ERROR)
+        fehlt = [n for n, v in stand.items() if not v]
+        self.conn_label.configure(
+            text="Verbunden" if not fehlt else "Getrennt: " + ", ".join(fehlt),
+            text_color=COLOR_TEXT_DIM if not fehlt else COLOR_WARNING)
 
     def _build_wallet_tabs(self):
-        """Horizontale Wallet-Tab-Leiste mit Scroll-Pfeilen."""
-        self._tab_bar = ctk.CTkFrame(
-            self._right_panel, height=36, fg_color="#0d1527", corner_radius=0
-        )
+        """Leiste mit den Wallets und dem Knopf zum Hinzufügen."""
+        self._tab_bar = ctk.CTkFrame(self._right_panel, height=48, fg_color=COLOR_SIDEBAR,
+                                     corner_radius=0)
         self._tab_bar.pack(side="top", fill="x", before=self.content)
         self._tab_bar.pack_propagate(False)
 
-        # Scroll-Pfeil links
-        self._tab_left_btn = ctk.CTkButton(
-            self._tab_bar, text="◀", width=28, height=28,
-            fg_color="transparent", hover_color="#1e3050",
-            text_color=COLOR_TEXT_DIM,
-            font=ctk.CTkFont(size=14),
-            command=lambda: self._scroll_tabs(-1),
-        )
-        self._tab_left_btn.pack(side="left", padx=(4, 0))
+        self._tab_left_btn = knopf(self._tab_bar, "", lambda: self._scroll_tabs(-1), "still",
+                                   "links", 30, width=30)
+        self._tab_right_btn = knopf(self._tab_bar, "", lambda: self._scroll_tabs(1), "still",
+                                    "rechts", 30, width=30)
+        self._tab_neu_btn = knopf(self._tab_bar, "Wallet hinzufügen", self._add_wallet, "still",
+                                  "neu", 32, width=150)
+        self._tab_container = ctk.CTkFrame(self._tab_bar, fg_color="transparent", height=36)
+        self._tab_container.pack(side="left", padx=(18, 0))
 
-        # Container fuer Tabs (scrollbar)
-        self._tab_container = ctk.CTkFrame(
-            self._tab_bar, fg_color="transparent", height=32
-        )
-        self._tab_container.pack(side="left", fill="x", expand=True, padx=2)
-
-        # Scroll-Pfeil rechts
-        self._tab_right_btn = ctk.CTkButton(
-            self._tab_bar, text="▶", width=28, height=28,
-            fg_color="transparent", hover_color="#1e3050",
-            text_color=COLOR_TEXT_DIM,
-            font=ctk.CTkFont(size=14),
-            command=lambda: self._scroll_tabs(1),
-        )
-        self._tab_right_btn.pack(side="right", padx=(0, 4))
-
-        # Tab-Buttons erstellen
         self._tab_buttons = []
         for i in range(MAX_WALLET_SLOTS):
             btn = ctk.CTkButton(
-                self._tab_container,
-                text=self._wallet_slots[i]["name"],
-                width=90, height=28,
-                font=ctk.CTkFont(size=11),
-                fg_color="transparent" if i != 0 else COLOR_ACCENT,
-                hover_color="#1e3050",
-                text_color=COLOR_TEXT_DIM if i != 0 else "white",
-                corner_radius=4,
-                command=lambda idx=i: self._on_tab_click(idx),
-            )
+                self._tab_container, text=self._wallet_slots[i]["name"], width=110, height=32,
+                font=schrift(13), fg_color="transparent", hover_color=COLOR_HOVER,
+                text_color=COLOR_TEXT_DIM, corner_radius=RADIUS_BUTTON,
+                command=lambda idx=i: self._on_tab_click(idx))
             btn.bind("<Double-Button-1>", lambda e, idx=i: self._rename_tab(idx))
+            btn.bind("<Button-3>", lambda e, idx=i: self._tab_menu(e, idx))
             self._tab_buttons.append(btn)
+        self._tab_bar.bind("<Configure>", lambda e: self._render_visible_tabs())
+        self._update_tab_buttons()
 
-        self._render_visible_tabs()
+    def _benutzte_slots(self):
+        """Plätze, die in der Leiste erscheinen: geöffnet oder mit bekannter Datei."""
+        return [i for i, s in enumerate(self._wallet_slots)
+                if s["loaded"] or (s["dat_file"] and os.path.exists(s["dat_file"]))]
 
     def _render_visible_tabs(self):
-        """Zeigt die sichtbaren Tabs basierend auf Scroll-Offset."""
-        for btn in self._tab_buttons:
-            btn.pack_forget()
-
-        # Berechne wie viele Tabs sichtbar sind (ca. 96px pro Tab)
-        try:
-            container_width = self._tab_container.winfo_width()
-            if container_width < 50:
-                container_width = 600  # Fallback beim Start
-        except Exception:
-            container_width = 600
-
-        visible_count = max(3, container_width // 96)
+        """Zeigt die Wallets, die in die Leiste passen. Pfeile nur bei Bedarf."""
+        slots = self._benutzte_slots()
+        breite = self._tab_bar.winfo_width() / self._tab_bar._get_widget_scaling()
+        if breite < 100:
+            breite = 780  # Fenster ist noch nicht gezeichnet
+        frei = breite - 36 - (160 if len(slots) < MAX_WALLET_SLOTS else 0)
+        platz = max(1, int(frei // 122))
+        if len(slots) > platz:
+            platz = max(1, int((frei - 72) // 122))
+        self._tab_scroll_offset = max(0, min(self._tab_scroll_offset, len(slots) - platz))
         start = self._tab_scroll_offset
-        end = min(start + visible_count, MAX_WALLET_SLOTS)
+        ansicht = (tuple(slots[start:start + platz]), len(slots) > platz, len(slots))
+        if ansicht == self._tab_ansicht:
+            return
+        self._tab_ansicht = ansicht
 
-        for i in range(start, end):
-            self._tab_buttons[i].pack(side="left", padx=2, pady=2)
-
-        # Scroll-Pfeile ein/ausblenden
-        self._tab_left_btn.configure(
-            text_color=COLOR_TEXT if start > 0 else "#2a2a3e"
-        )
-        self._tab_right_btn.configure(
-            text_color=COLOR_TEXT if end < MAX_WALLET_SLOTS else "#2a2a3e"
-        )
+        for w in (*self._tab_buttons, self._tab_left_btn, self._tab_right_btn, self._tab_neu_btn):
+            w.pack_forget()
+        if len(slots) > platz:
+            self._tab_left_btn.pack(side="left", padx=(10, 0), before=self._tab_container)
+            self._tab_right_btn.pack(side="left", after=self._tab_container)
+        for i in slots[start:start + platz]:
+            self._tab_buttons[i].pack(side="left", padx=(0, 6))
+        if len(slots) < MAX_WALLET_SLOTS:
+            self._tab_neu_btn.pack(side="right", padx=(0, 18))
 
     def _scroll_tabs(self, direction):
-        """Scrollt die Tab-Leiste links/rechts."""
-        new_offset = self._tab_scroll_offset + direction
-        if 0 <= new_offset < MAX_WALLET_SLOTS - 2:
-            self._tab_scroll_offset = new_offset
-            self._render_visible_tabs()
+        """Blättert die Wallet-Leiste um einen Eintrag."""
+        self._tab_scroll_offset += direction
+        self._render_visible_tabs()
+
+    def _tab_menu(self, ereignis, index):
+        """Rechtsklick auf ein Wallet."""
+        menue = tk.Menu(self, tearoff=0, bg=COLOR_CARD, fg=COLOR_TEXT, bd=0,
+                             activebackground=COLOR_ACCENT, activeforeground="white")
+        menue.add_command(label="Umbenennen", command=lambda: self._rename_tab(index))
+        menue.tk_popup(ereignis.x_root, ereignis.y_root)
+
+    def _add_wallet(self):
+        """Weiteres Wallet im ersten freien Platz anlegen oder öffnen."""
+        belegt = self._benutzte_slots()
+        frei = [i for i in range(MAX_WALLET_SLOTS) if i not in belegt]
+        if frei:
+            self._open_wallet_for_slot(frei[0])
 
     def _safe_after(self, ms, callback):
         """
@@ -888,27 +890,26 @@ class WalletApp(ctk.CTk):
 
     def _on_tab_click(self, index):
         """
-        Klick auf einen Wallet-Tab.
+        Klick auf ein Wallet. Geöffnete Wallets wechseln sofort.
 
-        Der eigentliche Wechsel wird ~250 ms verzoegert ausgefuehrt, damit ein
-        Doppelklick (Umbenennen) den Einzelklick stornieren kann – sonst
-        oeffnet ein Doppelklick auf einen leeren Slot faelschlich den
-        StartupDialog.
+        Nur bei einem noch gesperrten wird ~250 ms gewartet, damit ein
+        Doppelklick (Umbenennen) nicht den Dialog zum Oeffnen startet.
         """
         self._cancel_pending_tab_click()
-        self._tab_click_after_id = self.after(
-            250, lambda idx=index: self._do_tab_click(idx))
+        if self._wallet_slots[index]["loaded"]:
+            self._do_tab_click(index)
+        else:
+            self._tab_click_after_id = self.after(
+                250, lambda idx=index: self._do_tab_click(idx))
 
     def _do_tab_click(self, index):
         """Fuehrt den (ggf. verzoegerten) Tab-Wechsel aus."""
         self._tab_click_after_id = None
-        if index == self._active_slot:
-            return
-
         slot = self._wallet_slots[index]
         if not slot["loaded"]:
-            # Neues Wallet fuer diesen Slot erstellen/laden
             self._open_wallet_for_slot(index)
+            return
+        if index == self._active_slot:
             return
 
         # Aktuellen Slot-State speichern
@@ -937,7 +938,9 @@ class WalletApp(ctk.CTk):
         slot["bal_status"] = dict(self._bal_status)
         slot["doi_connected"] = self._doi_connected
         slot["price_doi"] = self._price_doi
-        slot["hist_data"] = self._hist_data.copy() if self._hist_data else {}
+        if "_incomplete" in self._hist_data:
+            # Nur fertig geladene Listen: Der Export verwendet sie weiter
+            slot["hist_data"] = self._hist_data.copy()
 
     def _restore_slot_state(self, index):
         """Stellt den State eines Slots wieder her."""
@@ -950,115 +953,119 @@ class WalletApp(ctk.CTk):
         self._price_doi = slot["price_doi"]
         self._hist_data = slot.get("hist_data", {}).copy()
 
-        # Verbindungsstatus aktualisieren
-        self.after(0, lambda: self.conn_label.configure(
-            text=self._get_conn_text(), text_color=COLOR_TEXT_DIM))
+        self._zeige_verbindung()
 
     def _update_tab_buttons(self):
-        """Aktualisiert die Tab-Button-Farben."""
+        """Aktualisiert Namen, Farben und Schloss-Symbole der Wallets."""
         for i, btn in enumerate(self._tab_buttons):
             slot = self._wallet_slots[i]
-            if i == self._active_slot:
-                btn.configure(fg_color=COLOR_ACCENT, text_color="white")
-            elif slot["loaded"]:
-                btn.configure(fg_color="#1e3050", text_color=COLOR_TEXT)
-            else:
-                btn.configure(fg_color="transparent", text_color=COLOR_TEXT_DIM)
+            aktiv, offen = i == self._active_slot and slot["loaded"], slot["loaded"]
+            btn.configure(
+                text=slot["name"], image=None if offen else symbol("schloss", 12, COLOR_TEXT_DIM),
+                fg_color=COLOR_HOVER if aktiv else "transparent",
+                text_color=COLOR_ACCENT_TEXT if aktiv else COLOR_TEXT if offen else COLOR_TEXT_DIM)
+        self._render_visible_tabs()
 
-    def _new_wallet_path(self, index):
-        """Freier Dateiname fuer ein neues Wallet in diesem Slot."""
-        return free_wallet_path(f"wallet-{index+1}.dat",
-                                [s.get("dat_file") for s in self._wallet_slots])
+    def _wallet_herstellen(self, action, data):
+        """
+        Wallet anlegen, wiederherstellen oder öffnen (laeuft im Hintergrund).
 
-    def _open_wallet_for_slot(self, index):
-        """Oeffnet den StartupDialog fuer einen bestimmten Slot."""
-        dialog = StartupDialog(self)
-        self.wait_window(dialog)
+        Returns: {"wm", "dat_file", "mnemonic"}, mnemonic nur bei neuen Wallets.
+        """
+        _kern_bereit()
+        wm = WalletManager(tron_api_key=load_config().get("tron", {}).get("api_key", ""))
+        mnemonic = None
+        if action == "load":
+            wm.load(data["path"], data["password"])
+            return {"wm": wm, "dat_file": data["path"], "mnemonic": None}
+        if action == "create":
+            mnemonic = wm.create(data["password"])
+        else:
+            wm.restore(data["mnemonic"], data["password"])
+        dat_file = self._new_wallet_path(data["slot"])
+        wm.save(dat_file)
+        return {"wm": wm, "dat_file": dat_file, "mnemonic": mnemonic}
 
-        if dialog.result is None:
-            return
-
-        # Aktuellen State speichern bevor wir wechseln
-        if self._wallet_slots[self._active_slot]["loaded"]:
-            self._save_slot_state(self._active_slot)
-
-        action, data = dialog.result
-        config = load_config()
-        tron_api_key = config.get("tron", {}).get("api_key", "")
-
-        try:
-            wm = WalletManager(tron_api_key=tron_api_key)
-
-            if action == "create":
-                mnemonic = wm.create(data["password"])
-                dat_file = self._new_wallet_path(index)
-                wm.save(dat_file)
-                seed_dlg = SeedDialog(self, mnemonic)
-                self.wait_window(seed_dlg)
-            elif action == "restore":
-                wm.restore(data["mnemonic"], data["password"])
-                dat_file = self._new_wallet_path(index)
-                wm.save(dat_file)
-            elif action == "load":
-                wm.load(data["path"], data["password"])
-                dat_file = data["path"]
-
-        except Exception as e:
-            self._show_error(f"Wallet-Fehler: {e}")
-            return
-
-        # Slot konfigurieren
+    def _slot_belegen(self, index, wm, dat_file):
+        """Traegt ein geoeffnetes Wallet in einen Slot ein."""
         slot = self._wallet_slots[index]
-        slot["wm"] = wm
-        slot["dat_file"] = dat_file
-        slot["loaded"] = True
-        slot["hist_data"] = {}
-        slot["balances"] = {"doi": 0, "trx": 0, "usdt": 0, "eth": 0, "wdoi": 0}
-        slot["bal_status"] = {}
-        slot["doi_connected"] = False
-        slot["price_doi"] = 0.0
-
-        # XT.com Client
+        slot.update(wm=wm, dat_file=dat_file, loaded=True, hist_data={}, bal_status={},
+                    balances={"doi": 0, "trx": 0, "usdt": 0, "eth": 0, "wdoi": 0},
+                    doi_connected=False, price_doi=0.0)
         if XTClient:
-            xt_conf = config.get("xt_com", {})
-            slot["xt"] = XTClient(
-                api_key=xt_conf.get("api_key", ""),
-                api_secret=xt_conf.get("api_secret", ""),
-            )
+            xt_conf = load_config().get("xt_com", {})
+            slot["xt"] = XTClient(api_key=xt_conf.get("api_key", ""),
+                                  api_secret=xt_conf.get("api_secret", ""))
 
-        # Aktivieren
+    def _slot_aktivieren(self, index):
+        """Zeigt das Wallet eines Slots an."""
         self._active_slot = index
         self._restore_slot_state(index)
         self._update_tab_buttons()
         self._save_tab_config()
         self._update_addresses()
         self._update_receive_page()
+        self._refresh_dashboard()
+
+    def _new_wallet_path(self, index):
+        """Freier Dateiname fuer ein neues Wallet in diesem Slot."""
+        return free_wallet_path(f"wallet-{index+1}.dat",
+                                [s.get("dat_file") for s in self._wallet_slots])
+
+    def _open_wallet_for_slot(self, index, auswahl=False):
+        """
+        Startdialog fuer einen Slot. True, wenn danach ein Wallet offen ist.
+
+        auswahl: erst fragen, was geoeffnet werden soll, statt gleich nach dem
+        Passwort der bekannten Datei.
+        """
+        belegt = self._benutzte_slots()
+        datei = self._wallet_slots[index]["dat_file"] if index in belegt else None
+        if not belegt and os.path.exists(WALLET_FILE):
+            datei = WALLET_FILE
+        dialog = StartupDialog(
+            self, lambda action, data: self._wallet_herstellen(action, {**data, "slot": index}),
+            datei, direkt=bool(datei) and not auswahl)
+        self.wait_window(dialog)
+        if dialog.result is None:
+            return False
+
+        # Aktuellen State speichern bevor wir wechseln
+        if self._wallet_slots[self._active_slot]["loaded"]:
+            self._save_slot_state(self._active_slot)
+        ergebnis = dialog.result
+
+        # Bereits bekannte Datei in ihrem Platz oeffnen, statt sie doppelt zu fuehren
+        pfad = os.path.abspath(ergebnis["dat_file"])
+        for i in self._benutzte_slots():
+            if os.path.abspath(self._wallet_slots[i]["dat_file"] or "") == pfad:
+                if self._wallet_slots[i]["loaded"]:
+                    self._do_tab_click(i)  # ist schon offen
+                    return True
+                index = i
+        # Neues Wallet nicht in einen Platz legen, der eine andere Datei kennt
+        fremd = self._wallet_slots[index]["dat_file"]
+        if fremd and os.path.exists(fremd) and os.path.abspath(fremd) != pfad:
+            frei = [i for i in range(MAX_WALLET_SLOTS) if i not in self._benutzte_slots()]
+            index = frei[0] if frei else index
+
+        self._slot_belegen(index, ergebnis["wm"], ergebnis["dat_file"])
+        if ergebnis["mnemonic"]:
+            self.wait_window(SeedDialog(self, ergebnis["mnemonic"]))
+        self._slot_aktivieren(index)
 
         # Verbindungen im Hintergrund
         threading.Thread(target=self._connect_and_refresh, daemon=True).start()
+        return True
 
     def _rename_tab(self, index):
-        """Doppelklick auf Tab: Name aendern."""
+        """Doppelklick oder Rechtsklick auf ein Wallet: Name ändern."""
         # Anstehenden Einzelklick stornieren – Doppelklick hat Vorrang
         self._cancel_pending_tab_click()
-        dialog = ctk.CTkToplevel(self)
-        dialog.title("Tab umbenennen")
-        dialog.geometry("300x140")
-        dialog.configure(fg_color=COLOR_BG)
-        dialog.transient(self)
-        dialog.grab_set()
-
-        ctk.CTkLabel(
-            dialog, text="Neuer Name:",
-            font=ctk.CTkFont(size=13),
-            text_color=COLOR_TEXT,
-        ).pack(pady=(15, 5))
-
-        name_entry = ctk.CTkEntry(
-            dialog, width=220, height=35,
-            font=ctk.CTkFont(size=13),
-        )
-        name_entry.pack(pady=5)
+        dialog = Dialogfenster(self, "Wallet umbenennen", 380)
+        dialog.kopf("Wallet umbenennen")
+        name_entry = feld(dialog)
+        name_entry.pack(fill="x", padx=28, pady=(4, 0))
         name_entry.insert(0, self._wallet_slots[index]["name"])
         name_entry.select_range(0, "end")
 
@@ -1066,18 +1073,106 @@ class WalletApp(ctk.CTk):
             new_name = name_entry.get().strip()
             if new_name:
                 self._wallet_slots[index]["name"] = new_name
-                self._tab_buttons[index].configure(text=new_name)
+                self._update_tab_buttons()
                 self._save_tab_config()
             dialog.destroy()
 
         name_entry.bind("<Return>", confirm)
-        ctk.CTkButton(
-            dialog, text="OK", height=32,
-            fg_color=COLOR_ACCENT,
-            command=confirm,
-        ).pack(pady=10)
+        dialog.knopfzeile(("Abbrechen", dialog.destroy, "neben"), ("Speichern", confirm, "haupt"))
+        dialog.fertig(name_entry)
 
-        dialog.after(100, name_entry.focus_set)
+    def _zeige_tx(self, tx):
+        """Einzelheiten einer Transaktion mit Notiz."""
+        tx_hash = tx.get("hash", "")
+        dialog = Dialogfenster(self, "Transaktion", 560)
+        dialog.kopf(tx.get("betrag", ""), f"{tx.get('titel', '')} · {tx.get('status', '')}",
+                    COLOR_SUCCESS if tx.get("direction") == "received" else COLOR_TEXT)
+        daten = ctk.CTkFrame(dialog, fg_color=COLOR_CARD, corner_radius=RADIUS_CARD)
+        daten.pack(fill="x", padx=28)
+
+        def _adresse(wert):
+            """Tron liefert Adressen teils hexadezimal, gezeigt wird die uebliche Form."""
+            if isinstance(wert, str) and len(wert) == 42 and wert.startswith("41"):
+                return self._tron_hex_to_base58(wert) or wert
+            return wert
+
+        block = tx.get("block", tx.get("height", 0))
+        for name, wert in (("Von", _adresse(tx.get("from"))), ("An", _adresse(tx.get("to"))),
+                           ("Block", str(block) if block and block > 0 else ""),
+                           ("Transaktions-ID", tx_hash)):
+            if not wert:
+                continue
+            text(daten, name, 12, farbe=COLOR_TEXT_DIM, height=18).pack(fill="x", padx=16, pady=(8, 0))
+            ctk.CTkLabel(daten, text=wert, font=(MONO, 13), text_color=COLOR_TEXT, anchor="w",
+                         justify="left", wraplength=460, height=20).pack(fill="x", padx=16)
+        ctk.CTkFrame(daten, height=10, fg_color="transparent").pack()
+        if not tx_hash:
+            dialog.knopfzeile(("Schließen", dialog.destroy, "haupt"))
+            dialog.fertig()
+            return
+
+        knopf(dialog, "Transaktions-ID kopieren", lambda: self._copy_to_clipboard(tx_hash),
+              "neben", "kopieren").pack(fill="x", padx=28, pady=(10, 4))
+        text(dialog, "Notiz, nur auf diesem PC sichtbar", 12, farbe=COLOR_TEXT_DIM).pack(
+            fill="x", padx=28, pady=(6, 0))
+        note_entry = feld(dialog, "Zum Beispiel: Bezahlung für Website")
+        note_entry.pack(fill="x", padx=28, pady=(2, 0))
+        if tx_hash in self._tx_notes:
+            note_entry.insert(0, self._tx_notes[tx_hash])
+
+        def save(event=None):
+            note = note_entry.get().strip()
+            if note != self._tx_notes.get(tx_hash, ""):
+                if note:
+                    self._tx_notes[tx_hash] = note
+                else:
+                    del self._tx_notes[tx_hash]
+                self._save_tx_notes()
+                self._render_history(keep_scroll=True)
+            dialog.destroy()
+
+        note_entry.bind("<Return>", save)
+        dialog.knopfzeile(("Schließen", dialog.destroy, "neben"), ("Notiz speichern", save, "haupt"))
+        dialog.fertig(note_entry)
+
+    def _seite(self, page_id):
+        """Seite holen, beim ersten Mal aufbauen."""
+        if page_id not in self._pages:
+            page = tk.Frame(self.content, bg=COLOR_BG)
+            self._pages[page_id] = page
+            getattr(self, f"_create_{page_id}_page")(page)
+            # Felder, die mit der Tabulatortaste erreichbar sind
+            offen, felder = [page], []
+            while offen:
+                w = offen.pop()
+                offen.extend(w.winfo_children())
+                if w.winfo_class() in ("Entry", "Text", "Canvas"):
+                    felder.append((w, str(tk.Misc.cget(w, "takefocus"))))
+            self._felder[page_id] = felder
+            self._seite_verdecken(page_id)
+        return self._pages[page_id]
+
+    def _seite_verdecken(self, page_id):
+        """
+        Schiebt eine Seite neben das Fenster und nimmt ihre Felder aus der Tab-Folge.
+
+        Aushaengen (pack_forget) kostet beim Zurueckholen 5 bis 60 ms, weil Tk
+        jedes Element neu einhaengt. Verschieben kostet rund 1 ms.
+        """
+        seite = self._pages[page_id]
+        vorbild = self._pages.get(self._gezeigt, seite)
+        seite.place(x=-20000, y=0, relwidth=0, relheight=0,
+                    width=max(vorbild.winfo_width(), 200), height=max(vorbild.winfo_height(), 200))
+        for w, _ in self._felder[page_id]:
+            tk.Misc.configure(w, takefocus=0)
+
+    def _seiten_vorbereiten(self):
+        """Baut die übrigen Seiten nacheinander auf, während das Programm wartet."""
+        for page_id in self._nav_buttons:
+            if page_id not in self._pages:
+                self._seite(page_id)
+                self.after(40, self._seiten_vorbereiten)
+                return
 
     def _save_tab_config(self):
         """Speichert Tab-Namen und Zuordnungen in tab_config.json."""
@@ -1147,7 +1242,7 @@ class WalletApp(ctk.CTk):
             "daily_limit_eur": self._daily_limit_eur,
             "undo_seconds": self._undo_seconds,
         }
-        save_config(config)
+        return save_config(config)
 
     def _save_daily_sends(self):
         """Speichert Tagesumsaetze."""
@@ -1170,71 +1265,24 @@ class WalletApp(ctk.CTk):
         self._daily_sends[today] = self._daily_sends.get(today, 0.0) + amount_eur
         self._save_daily_sends()
 
-    def _edit_tx_note(self, tx_hash):
-        """Dialog zum Bearbeiten einer Transaktions-Notiz."""
-        dialog = ctk.CTkToplevel(self)
-        dialog.title("Notiz bearbeiten")
-        dialog.geometry("420x180")
-        dialog.configure(fg_color=COLOR_BG)
-        dialog.transient(self)
-        dialog.grab_set()
-
-        ctk.CTkLabel(
-            dialog, text="Notiz fuer diese Transaktion:",
-            font=ctk.CTkFont(size=13, weight="bold"),
-            text_color=COLOR_TEXT,
-        ).pack(pady=(15, 5))
-
-        ctk.CTkLabel(
-            dialog, text=f"TX: {shorten_addr(tx_hash, 12)}",
-            font=ctk.CTkFont(family="Consolas", size=10),
-            text_color=COLOR_TEXT_DIM,
-        ).pack(pady=(0, 8))
-
-        note_entry = ctk.CTkEntry(
-            dialog, width=350, height=35,
-            font=ctk.CTkFont(size=13),
-            placeholder_text="z.B. Bezahlung fuer Website...",
-        )
-        note_entry.pack(pady=5)
-        existing = self._tx_notes.get(tx_hash, "")
-        if existing:
-            note_entry.insert(0, existing)
-            note_entry.select_range(0, "end")
-
-        def save(event=None):
-            note = note_entry.get().strip()
-            if note:
-                self._tx_notes[tx_hash] = note
-            elif tx_hash in self._tx_notes:
-                del self._tx_notes[tx_hash]
-            self._save_tx_notes()
-            dialog.destroy()
-            # History neu rendern um Notiz anzuzeigen
-            self._render_history()
-
-        note_entry.bind("<Return>", save)
-        ctk.CTkButton(
-            dialog, text="Speichern", height=32,
-            fg_color=COLOR_ACCENT, hover_color=COLOR_ACCENT_HOVER,
-            command=save,
-        ).pack(pady=8)
-
-        dialog.after(100, note_entry.focus_set)
-
     def _show_page(self, page_id):
         """Zeigt eine Seite an."""
-        for pid, btn in self._nav_buttons.items():
-            if pid == page_id:
-                btn.configure(fg_color=COLOR_ACCENT, text_color="white")
-            else:
-                btn.configure(fg_color="transparent", text_color=COLOR_TEXT)
-
-        for pid, frame in self._pages.items():
-            if pid == page_id:
-                frame.pack(fill="both", expand=True, padx=15, pady=(10, 0))
-            else:
-                frame.pack_forget()
+        seite = self._seite(page_id)
+        if page_id != self._gezeigt:
+            if self._gezeigt:
+                self._seite_verdecken(self._gezeigt)
+                self._nav_buttons[self._gezeigt].configure(
+                    fg_color="transparent", text_color=COLOR_TEXT_DIM,
+                    image=self._nav_bilder[self._gezeigt][0])
+                self.focus_set()  # Tastatureingaben nicht in die verdeckte Seite
+            self._nav_buttons[page_id].configure(
+                fg_color=COLOR_HOVER, text_color=COLOR_TEXT, image=self._nav_bilder[page_id][1])
+            s = self._get_window_scaling()
+            seite.place(x=int(28 * s), y=int(18 * s), relwidth=1, relheight=1,
+                        width=-int(52 * s), height=-int(34 * s))
+            for w, vorher in self._felder[page_id]:
+                tk.Misc.configure(w, takefocus=vorher)
+            self._gezeigt = page_id
 
         # v0.9.6: aktuellen Page-Namen merken (fuer Auto-Refresh-Timer)
         self._current_page = page_id
@@ -1245,6 +1293,8 @@ class WalletApp(ctk.CTk):
             # oder evictet sein – Dashboard frisch validieren bevor Salden angezeigt
             self._validate_unconfirmed_async()
             self._refresh_dashboard()
+        elif page_id == "send":
+            self._on_chain_select(self._send_chain.get())
         elif page_id == "exchange":
             self._refresh_exchange()
         elif page_id == "receive":
@@ -1256,6 +1306,13 @@ class WalletApp(ctk.CTk):
 
         # v0.9.6: Auto-Refresh nur waehrend "history" sichtbar
         self._tick_history_autorefresh()
+
+    def _seitenkopf(self, page, titel):
+        """Ueberschrift, rechts ist Platz fuer Knoepfe."""
+        kopf = ctk.CTkFrame(page, fg_color="transparent")
+        kopf.pack(fill="x", pady=(0, 12))
+        text(kopf, titel, 22, True).pack(side="left")
+        return kopf
 
     def _tick_history_autorefresh(self):
         """
@@ -1313,441 +1370,321 @@ class WalletApp(ctk.CTk):
     # Seiten erstellen
     # ──────────────────────────────────────
 
-    def _create_pages(self):
-        self._create_dashboard_page()
-        self._create_send_page()
-        self._create_receive_page()
-        self._create_history_page()
-        self._create_exchange_page()
-        self._create_settings_page()
-
     # ── Dashboard ──
 
-    def _create_dashboard_page(self):
-        page = ctk.CTkFrame(self.content, fg_color="transparent")
-        self._pages["dashboard"] = page
+    # ── Übersicht ──
 
-        ctk.CTkLabel(
-            page, text="Dashboard",
-            font=ctk.CTkFont(size=22, weight="bold"),
-            text_color=COLOR_TEXT, anchor="w",
-        ).pack(fill="x", pady=(5, 10))
+    def _create_dashboard_page(self, page):
+        kopf = self._seitenkopf(page, "Übersicht")
+        self._refresh_btn = knopf(kopf, "Aktualisieren", self._refresh_balances_async, "neben",
+                                  "laden", 34, width=130)
+        self._refresh_btn.pack(side="right")
 
-        # Balance Cards
-        cards = ctk.CTkFrame(page, fg_color="transparent")
-        cards.pack(fill="x")
-        cards.grid_columnconfigure((0, 1, 2), weight=1, uniform="col")
-
-        self._doi_card = self._make_balance_card(cards, "DOI", "0.00000000", COLOR_DOI, 0, 0)
-        self._trx_card = self._make_balance_card(cards, "TRX", "0.000000", COLOR_TRX, 0, 1)
-        self._usdt_card = self._make_balance_card(cards, "USDT", "0.00", COLOR_USDT, 0, 2)
-        self._eth_card = self._make_balance_card(cards, "ETH", "0.000000", COLOR_ETH, 1, 0)
-        self._wdoi_card = self._make_balance_card(cards, "wDOI", "0.0000", COLOR_WDOI, 1, 1)
+        # Gesamtwert und die beiden häufigsten Aktionen
+        oben = karte(page)
+        oben.pack(fill="x")
+        aktionen = ctk.CTkFrame(oben, fg_color="transparent")
+        aktionen.pack(side="right", padx=18, pady=18)
+        knopf(aktionen, "Senden", lambda: self._show_page("send"), "haupt", "senden", 44,
+              width=132).pack(side="left", padx=(0, 10))
+        knopf(aktionen, "Empfangen", lambda: self._show_page("receive"), "neben", "empfangen", 44,
+              width=132).pack(side="left")
+        text(oben, "Geschätzter Gesamtwert", 13, farbe=COLOR_TEXT_DIM, height=20).pack(
+            fill="x", padx=18, pady=(14, 0))
+        self._total_label = text(oben, "–", 28, True, height=38)
+        self._total_label.pack(fill="x", padx=18)
+        self._price_label = text(oben, "", 12, farbe=COLOR_TEXT_DIM, height=20)
+        self._price_label.pack(fill="x", padx=18, pady=(0, 12))
 
         # v0.9.8: Hinweis, wenn Salden nicht (vollstaendig) abgerufen werden konnten
-        self._bal_warn_label = ctk.CTkLabel(
-            page, text="",
-            font=ctk.CTkFont(size=12),
-            text_color=COLOR_WARNING, anchor="w", wraplength=760, justify="left",
-        )
-        self._bal_warn_label.pack(fill="x", padx=5, pady=(2, 0))
+        self._bal_warn_label = text(page, "", 12, farbe=COLOR_WARNING, umbruch=True)
 
-        # Adressen
-        addr_frame = ctk.CTkFrame(page, fg_color=COLOR_CARD, corner_radius=10)
-        addr_frame.pack(fill="x", pady=(12, 0))
+        # Guthaben
+        self._guthaben = karte(page)
+        self._guthaben.pack(fill="x", pady=(12, 0))
+        self._guthaben.grid_columnconfigure(1, weight=1)
+        self._bal_labels, self._wert_labels = {}, {}
+        for i, (kuerzel, (name, netz, *_)) in enumerate(WAEHRUNGEN.items()):
+            rand = (10 if i == 0 else 4, 10 if i == 4 else 4)
+            ctk.CTkLabel(self._guthaben, text="", image=muenze(kuerzel, 32)).grid(
+                row=i, column=0, padx=(18, 12), pady=rand)
+            links = ctk.CTkFrame(self._guthaben, fg_color="transparent")
+            links.grid(row=i, column=1, sticky="w", pady=rand)
+            text(links, kuerzel, 14, True, height=20).pack(fill="x")
+            text(links, name if name == netz else f"{name} · {netz}", 11, farbe=COLOR_TEXT_DIM,
+                 height=16).pack(fill="x")
+            rechts = ctk.CTkFrame(self._guthaben, fg_color="transparent")
+            rechts.grid(row=i, column=2, sticky="e", padx=(0, 18), pady=rand)
+            self._bal_labels[kuerzel.lower()] = text(rechts, "–", 15, True, height=20, anchor="e")
+            self._bal_labels[kuerzel.lower()].pack(fill="x")
+            self._wert_labels[kuerzel.lower()] = text(rechts, "", 11, farbe=COLOR_TEXT_DIM,
+                                                      height=16, anchor="e")
+            self._wert_labels[kuerzel.lower()].pack(fill="x")
 
-        ctk.CTkLabel(
-            addr_frame, text="Adressen",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            text_color=COLOR_TEXT, anchor="w",
-        ).pack(fill="x", padx=15, pady=(10, 5))
+        # Adressen, ein Klick kopiert
+        adressen = karte(page)
+        adressen.pack(fill="x", pady=(12, 0))
+        adressen.grid_columnconfigure(1, weight=1)
+        self._addr_labels = {}
+        for i, (chain, name) in enumerate((("doi", "DOI"), ("tron", "TRX und USDT"),
+                                           ("eth", "ETH und wDOI"))):
+            rand = (10 if i == 0 else 1, 10 if i == 2 else 1)
+            text(adressen, name, 12, farbe=COLOR_TEXT_DIM, height=26).grid(
+                row=i, column=0, sticky="w", padx=(18, 16), pady=rand)
+            self._addr_labels[chain] = ctk.CTkLabel(adressen, text="–", font=(MONO, 13),
+                                                    text_color=COLOR_TEXT, anchor="w", height=26)
+            self._addr_labels[chain].grid(row=i, column=1, sticky="w", pady=rand)
+            knopf(adressen, "", lambda c=chain: self._kopiere_adresse(c), "still", "kopieren", 26,
+                  width=34).grid(row=i, column=2, padx=(0, 14), pady=rand)
 
-        self._addr_doi_label = ctk.CTkLabel(
-            addr_frame, text="DOI:   –",
-            font=ctk.CTkFont(family="Consolas", size=13),
-            text_color=COLOR_TEXT_DIM, anchor="w",
-        )
-        self._addr_doi_label.pack(fill="x", padx=15, pady=1)
+        self._update_addresses()
 
-        self._addr_tron_label = ctk.CTkLabel(
-            addr_frame, text="Tron:  –",
-            font=ctk.CTkFont(family="Consolas", size=13),
-            text_color=COLOR_TEXT_DIM, anchor="w",
-        )
-        self._addr_tron_label.pack(fill="x", padx=15, pady=1)
-
-        self._addr_eth_label = ctk.CTkLabel(
-            addr_frame, text="ETH:   –",
-            font=ctk.CTkFont(family="Consolas", size=13),
-            text_color=COLOR_TEXT_DIM, anchor="w",
-        )
-        self._addr_eth_label.pack(fill="x", padx=15, pady=(1, 10))
-
-        # Refresh Button
-        ctk.CTkButton(
-            page, text="🔄  Aktualisieren",
-            font=ctk.CTkFont(size=13),
-            height=35, width=160,
-            fg_color=COLOR_CARD, hover_color="#2a3a5c",
-            border_width=1, border_color=COLOR_ACCENT,
-            command=self._refresh_balances_async,
-        ).pack(pady=(12, 0))
-
-        # DOI Preis
-        self._price_label = ctk.CTkLabel(
-            page, text="",
-            font=ctk.CTkFont(size=12),
-            text_color=COLOR_TEXT_DIM,
-        )
-        self._price_label.pack(pady=(8, 0))
-
-    def _make_balance_card(self, parent, name, value, color, row, col):
-        card = ctk.CTkFrame(parent, fg_color=COLOR_CARD, corner_radius=10, height=100)
-        card.grid(row=row, column=col, padx=5, pady=(0, 5), sticky="nsew")
-        card.grid_propagate(False)
-
-        ctk.CTkLabel(
-            card, text=name,
-            font=ctk.CTkFont(size=13, weight="bold"),
-            text_color=color,
-        ).pack(anchor="w", padx=15, pady=(12, 0))
-
-        val_label = ctk.CTkLabel(
-            card, text=value,
-            font=ctk.CTkFont(size=20, weight="bold"),
-            text_color=COLOR_TEXT,
-        )
-        val_label.pack(anchor="w", padx=15, pady=(2, 0))
-
-        return val_label
+    def _kopiere_adresse(self, chain):
+        adresse = self.wm and self.wm.primary_addresses.get(chain)
+        if adresse:
+            self._copy_to_clipboard(adresse)
 
     # ── Senden ──
 
-    def _create_send_page(self):
-        page = ctk.CTkFrame(self.content, fg_color="transparent")
-        self._pages["send"] = page
+    # ── Senden ──
 
-        ctk.CTkLabel(
-            page, text="Senden",
-            font=ctk.CTkFont(size=22, weight="bold"),
-            text_color=COLOR_TEXT, anchor="w",
-        ).pack(fill="x", pady=(5, 10))
+    _SENDEHINWEIS = {
+        "DOI": "Netzwerkgebühr rund 0,0002 DOI, zusätzlich zum Betrag.",
+        "TRX": "Die Netzwerkgebühr wird in TRX bezahlt. Lass dafür etwas TRX übrig.",
+        "USDT": "USDT gehen über Tron (TRC-20). Dafür müssen mindestens 30 TRX im Wallet liegen.",
+        "ETH": "Die Netzwerkgebühr (Gas) kommt zum Betrag dazu und schwankt.",
+        "wDOI": "wDOI gehen über Ethereum. Die Netzwerkgebühr (Gas) wird in ETH bezahlt.",
+    }
 
-        # Chain-Auswahl
-        chain_frame = ctk.CTkFrame(page, fg_color="transparent")
-        chain_frame.pack(fill="x", pady=(0, 10))
+    def _create_send_page(self, page):
+        self._seitenkopf(page, "Senden")
+        self._send_chain = umschalter(page, list(WAEHRUNGEN), self._on_chain_select, 40, COLOR_CARD)
+        self._send_chain.pack(fill="x", pady=(0, 12))
 
-        self._send_chain = ctk.CTkSegmentedButton(
-            chain_frame,
-            values=["DOI", "TRX", "USDT", "ETH", "wDOI"],
-            font=ctk.CTkFont(size=14),
-            selected_color=COLOR_ACCENT,
-            selected_hover_color=COLOR_ACCENT_HOVER,
-            command=self._on_chain_select,
-        )
-        self._send_chain.set("DOI")
-        self._send_chain.pack(fill="x")
+        form = karte(page)
+        form.pack(fill="x")
 
-        # Formular
-        form = ctk.CTkFrame(page, fg_color=COLOR_CARD, corner_radius=10)
-        form.pack(fill="x", pady=(0, 10))
+        text(form, "Empfängeradresse", 13, True).pack(fill="x", padx=18, pady=(14, 2))
+        zeile = ctk.CTkFrame(form, fg_color="transparent")
+        zeile.pack(fill="x", padx=18)
+        self._send_addr = feld(zeile, "Adresse einfügen", hoehe=42, font=(MONO, 14))
+        self._send_addr.pack(side="left", fill="x", expand=True)
+        knopf(zeile, "Einfügen", self._adresse_einfuegen, "neben", "einfuegen", 42,
+              width=112).pack(side="left", padx=(8, 0))
+        self._send_addr_info = text(form, "", 12, farbe=COLOR_TEXT_DIM, height=20)
+        self._send_addr_info.pack(fill="x", padx=18, pady=(2, 0))
 
-        ctk.CTkLabel(
-            form, text="Empfänger-Adresse:",
-            font=ctk.CTkFont(size=13), text_color=COLOR_TEXT, anchor="w",
-        ).pack(fill="x", padx=15, pady=(12, 3))
-
-        self._send_addr = ctk.CTkEntry(
-            form, height=38, font=ctk.CTkFont(size=13),
-            placeholder_text="Adresse eingeben...",
-        )
-        self._send_addr.pack(fill="x", padx=15)
-
-        ctk.CTkLabel(
-            form, text="Betrag:",
-            font=ctk.CTkFont(size=13), text_color=COLOR_TEXT, anchor="w",
-        ).pack(fill="x", padx=15, pady=(10, 3))
-
-        amount_frame = ctk.CTkFrame(form, fg_color="transparent")
-        amount_frame.pack(fill="x", padx=15, pady=(0, 12))
-
-        self._send_amount = ctk.CTkEntry(
-            amount_frame, height=38, font=ctk.CTkFont(size=13),
-            placeholder_text="0.00", width=200,
-        )
+        text(form, "Betrag", 13, True).pack(fill="x", padx=18, pady=(6, 2))
+        zeile = ctk.CTkFrame(form, fg_color="transparent")
+        zeile.pack(fill="x", padx=18)
+        self._send_amount = feld(zeile, "0,00", 220, 42, font=schrift(16))
         self._send_amount.pack(side="left")
-
-        self._send_chain_label = ctk.CTkLabel(
-            amount_frame, text="DOI",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            text_color=COLOR_ACCENT,
-        )
-        self._send_chain_label.pack(side="left", padx=10)
-
-        self._send_balance_label = ctk.CTkLabel(
-            amount_frame, text="Verfügbar: –",
-            font=ctk.CTkFont(size=12),
-            text_color=COLOR_TEXT_DIM,
-        )
+        self._send_chain_label = text(zeile, "DOI", 15, True, COLOR_ACCENT_TEXT)
+        self._send_chain_label.pack(side="left", padx=12)
+        self._send_balance_label = text(zeile, "", 13, farbe=COLOR_TEXT_DIM)
         self._send_balance_label.pack(side="right")
+        self._send_amount_info = text(form, "", 12, farbe=COLOR_TEXT_DIM, height=20)
+        self._send_amount_info.pack(fill="x", padx=18, pady=(2, 0))
+        self._send_fee_label = text(form, "", 12, farbe=COLOR_TEXT_DIM, height=20)
+        self._send_fee_label.pack(fill="x", padx=18, pady=(0, 14))
+        for eintrag in (self._send_addr, self._send_amount):
+            eintrag.bind("<KeyRelease>", lambda e: self._pruefe_eingabe())
+            eintrag.bind("<Return>", lambda e: self._do_send())
+            # Einfuegen per Maus meldet keinen Tastendruck
+            eintrag.bind("<<Paste>>", lambda e: self.after(20, self._pruefe_eingabe), add="+")
 
-        # Senden Button
-        self._send_btn = ctk.CTkButton(
-            page, text="📤  Senden",
-            font=ctk.CTkFont(size=16, weight="bold"),
-            height=45,
-            fg_color=COLOR_ACCENT, hover_color=COLOR_ACCENT_HOVER,
-            command=self._do_send,
-        )
-        self._send_btn.pack(fill="x", pady=(5, 5))
+        self._send_btn = knopf(page, "Prüfen und senden", self._do_send, "haupt", "senden", 48,
+                               font=schrift(15, True))
+        self._send_btn.pack(fill="x", pady=(14, 8))
+        self._send_status = text(page, "", 13, umbruch=True)
+        self._send_status.pack(fill="x")
+        self._send_kopieren = knopf(page, "Transaktions-ID kopieren", None, "neben", "kopieren",
+                                    width=210)
+        self._on_chain_select("DOI")
 
-        self._send_status = ctk.CTkLabel(
-            page, text="",
-            font=ctk.CTkFont(size=13),
-            text_color=COLOR_TEXT,
-            wraplength=600,
-        )
-        self._send_status.pack(pady=(5, 0))
+    def _adresse_einfuegen(self):
+        """Zwischenablage in das Adressfeld übernehmen."""
+        try:
+            inhalt = self.clipboard_get().strip()
+        except Exception:
+            return
+        self._send_addr.delete(0, "end")
+        self._send_addr.insert(0, inhalt[:200])
+        self._pruefe_eingabe()
+
+    @staticmethod
+    def _adresse_gueltig(chain, addr):
+        if chain == "DOI":
+            return validate_doi_address(addr, bech32_hrp="dc")
+        if chain in ("ETH", "wDOI"):
+            return validate_eth_address(addr)
+        return validate_tron_address(addr)
+
+    def _pruefe_eingabe(self):
+        """Prüft Adresse und Betrag schon beim Tippen."""
+        chain = self._send_chain.get()
+        addr = self._send_addr.get().strip()
+        if not addr:
+            self._send_addr_info.configure(text="")
+        elif self._adresse_gueltig(chain, addr):
+            self._send_addr_info.configure(text=f"{OK} Gültige Adresse für {chain}",
+                                           text_color=COLOR_SUCCESS)
+        else:
+            self._send_addr_info.configure(text=f"Noch keine gültige Adresse für {chain}",
+                                           text_color=COLOR_WARNING)
+
+        eingabe = self._send_amount.get().strip()
+        if not eingabe:
+            self._send_amount_info.configure(text="")
+            return
+        try:
+            amount = zahl_lesen(eingabe)
+        except ValueError:
+            self._send_amount_info.configure(
+                text="Bitte nur eine Zahl eingeben, ohne Tausenderzeichen. Beispiel: 1250,5",
+                text_color=COLOR_WARNING)
+            return
+        if amount > self._balances.get(chain.lower(), 0):
+            self._send_amount_info.configure(text="Mehr als verfügbar", text_color=COLOR_WARNING)
+            return
+        wert = self._wert_usdt(chain, amount)
+        self._send_amount_info.configure(
+            text=f"Du sendest {zahl_genau(amount)} {chain}"
+                 + (f", etwa {zahl(wert, 2)} USDT" if wert else ""), text_color=COLOR_TEXT_DIM)
 
     def _on_chain_select(self, chain):
         self._send_chain_label.configure(text=chain)
-        bal = self._balances.get(chain.lower(), 0)
-        if chain == "DOI":
-            self._send_balance_label.configure(text=f"Verfügbar: {format_doi(bal)} DOI")
-        elif chain == "TRX":
-            self._send_balance_label.configure(text=f"Verfügbar: {format_trx(bal)} TRX")
-        elif chain == "USDT":
-            self._send_balance_label.configure(text=f"Verfügbar: {format_usdt(bal)} USDT")
-        elif chain == "ETH":
-            self._send_balance_label.configure(text=f"Verfügbar: {format_eth(bal)} ETH")
-        elif chain == "wDOI":
-            self._send_balance_label.configure(text=f"Verfügbar: {format_wdoi(bal)} wDOI")
+        self._send_balance_label.configure(
+            text=f"Verfügbar: {zahl(self._balances.get(chain.lower(), 0))} {chain}")
+        self._send_fee_label.configure(text=self._SENDEHINWEIS[chain])
+        self._pruefe_eingabe()
 
     # ── Empfangen ──
 
-    def _create_receive_page(self):
-        page = ctk.CTkFrame(self.content, fg_color="transparent")
-        self._pages["receive"] = page
+    # ── Empfangen ──
 
-        # Scrollable container
-        scroll = ctk.CTkScrollableFrame(page, fg_color="transparent")
-        scroll.pack(fill="both", expand=True)
+    _EMPFANG = {
+        # Auswahl: (Schluessel, Waehrungen, Netzwerk, Warnung)
+        "DOI": ("doi", "DOI", "Doichain",
+                "Nur DOI an diese Adresse senden. Bei jedem Aufruf erscheint eine neue Adresse, "
+                "das schützt deine Privatsphäre. Alle früheren bleiben gültig."),
+        "TRX und USDT": ("tron", "TRX und USDT", "Tron (TRC-20)",
+                         "USDT nur über das Netzwerk Tron (TRC-20) schicken lassen. Über ein "
+                         "anderes Netzwerk gesendete USDT kommen hier nicht an."),
+        "ETH und wDOI": ("eth", "ETH und wDOI", "Ethereum (ERC-20)",
+                         "Nur ETH und wDOI über das Netzwerk Ethereum senden."),
+    }
 
-        ctk.CTkLabel(
-            scroll, text="Empfangen",
-            font=ctk.CTkFont(size=22, weight="bold"),
-            text_color=COLOR_TEXT, anchor="w",
-        ).pack(fill="x", pady=(5, 10))
+    def _create_receive_page(self, page):
+        self._seitenkopf(page, "Empfangen")
+        self._recv_wahl = umschalter(page, list(self._EMPFANG), lambda _: self._zeige_empfang(), 40,
+                                     COLOR_CARD)
+        self._recv_wahl.pack(fill="x", pady=(0, 12))
 
-        # DOI Adresse (v0.9.6: mit Refresh-Button, jeder Aufruf eine neue Adresse)
-        self._recv_doi_frame = self._make_address_card(scroll, "DOI", COLOR_DOI, with_refresh=True)
-        # Tron Adresse
-        self._recv_tron_frame = self._make_address_card(scroll, "Tron (TRX/USDT)", COLOR_TRX)
-        # ETH Adresse
-        self._recv_eth_frame = self._make_address_card(scroll, "Ethereum (ETH/wDOI)", COLOR_ETH)
-
-        # Privacy-Hinweis fuer die DOI-Empfangs-Logik
-        ctk.CTkLabel(
-            scroll,
-            text="ℹ️  Jeder Aufruf dieser Seite zeigt eine neue DOI-Empfangsadresse "
-                 "(BIP-44, mehr Privatsphäre). Frühere Adressen bleiben gültig.",
-            font=ctk.CTkFont(size=11),
-            text_color=COLOR_TEXT_DIM,
-            wraplength=600, justify="left",
-        ).pack(fill="x", pady=(4, 10), padx=4)
-
-    def _make_address_card(self, parent, label, color, with_refresh=False):
-        card = ctk.CTkFrame(parent, fg_color=COLOR_CARD, corner_radius=RADIUS_CARD)
-        card.pack(fill="x", pady=(0, 10))
-
-        header = ctk.CTkFrame(card, fg_color="transparent")
-        header.pack(fill="x", padx=15, pady=(10, 5))
-
-        ctk.CTkLabel(
-            header, text=label,
-            font=ctk.CTkFont(size=14, weight="bold"),
-            text_color=color,
-        ).pack(side="left")
-
-        # Index-Label rechts im Header (v0.9.6, nur fuer DOI)
-        index_label = None
-        if with_refresh:
-            index_label = ctk.CTkLabel(
-                header, text="",
-                font=ctk.CTkFont(size=11),
-                text_color=COLOR_TEXT_DIM,
-            )
-            index_label.pack(side="right")
-
-        addr_label = ctk.CTkLabel(
-            card, text="–",
-            font=ctk.CTkFont(family="Consolas", size=15),
-            text_color=COLOR_TEXT,
-        )
-        addr_label.pack(padx=15, pady=(0, 3))
-
-        # Button-Reihe (Kopieren + optional Refresh)
-        btn_row = ctk.CTkFrame(card, fg_color="transparent")
-        btn_row.pack(pady=(0, 10))
-
-        copy_btn = ctk.CTkButton(
-            btn_row, text="📋 Kopieren", height=30, width=120,
-            font=ctk.CTkFont(size=12),
-            fg_color="transparent", hover_color="#2a3a5c",
-            border_width=1, border_color=COLOR_ACCENT,
-            corner_radius=RADIUS_BUTTON,
-        )
-        copy_btn.pack(side="left", padx=4)
-
-        refresh_btn = None
-        if with_refresh:
-            refresh_btn = ctk.CTkButton(
-                btn_row, text="🔄 Neue Adresse", height=30, width=140,
-                font=ctk.CTkFont(size=12),
-                fg_color="transparent", hover_color="#2a3a5c",
-                border_width=1, border_color=COLOR_TEXT_DIM,
-                corner_radius=RADIUS_BUTTON,
-            )
-            refresh_btn.pack(side="left", padx=4)
-
-        # QR placeholder
-        qr_label = ctk.CTkLabel(card, text="")
-        qr_label.pack(pady=(0, 10))
-
-        return {
-            "card": card, "addr_label": addr_label,
-            "copy_btn": copy_btn, "refresh_btn": refresh_btn,
-            "qr_label": qr_label, "index_label": index_label,
-        }
+        k = karte(page)
+        k.pack(fill="x")
+        self._recv_titel = ctk.CTkLabel(k, text="", font=schrift(14, True), text_color=COLOR_TEXT)
+        self._recv_titel.pack(pady=(16, 10))
+        self._recv_qr = ctk.CTkLabel(k, text="", height=220)
+        self._recv_qr.pack()
+        self._recv_addr = ctk.CTkLabel(k, text="–", font=(MONO, 16), text_color=COLOR_TEXT,
+                                       wraplength=640)
+        self._recv_addr.pack(padx=18, pady=(12, 10))
+        self._recv_knoepfe = ctk.CTkFrame(k, fg_color="transparent")
+        self._recv_knoepfe.pack(pady=(0, 6))
+        knopf(self._recv_knoepfe, "Adresse kopieren", self._kopiere_empfang, "haupt", "kopieren", 42,
+              width=190).pack(side="left", padx=5)
+        self._recv_neu = knopf(self._recv_knoepfe, "Neue Adresse",
+                               lambda: self._update_receive_page(generate_new=True), "neben", "laden",
+                               42, width=150)
+        self._recv_index = ctk.CTkLabel(k, text="", font=schrift(11), text_color=COLOR_TEXT_DIM,
+                                        height=16)
+        self._recv_index.pack(pady=(0, 12))
+        self._recv_hinweis = text(page, "", 13, farbe=COLOR_WARNING, umbruch=True)
+        self._recv_hinweis.pack(fill="x", pady=(12, 0))
 
     def _update_receive_page(self, generate_new=False):
+        """Adressen des aktiven Wallets übernehmen, bei Bedarf eine neue DOI-Adresse."""
         if not self.wm:
             return
-
-        # DOI: optional eine frische Adresse generieren (v0.9.6: bei jedem Tab-Aufruf)
-        doi_idx = None
+        adressen = self.wm.primary_addresses
+        self._recv_adressen = {c: adressen.get(c, "–") for c in ("doi", "tron", "eth")}
+        self._recv_doi_index = 0  # Standard-Adresse ist Index 0
         if generate_new and self.wm.doi:
             try:
-                doi_addr = self.wm.doi.get_new_receive_address()
-                doi_idx = self.wm.doi._receive_index - 1
+                self._recv_adressen["doi"] = self.wm.doi.get_new_receive_address()
+                self._recv_doi_index = self.wm.doi._receive_index - 1
                 # Index persistieren, damit Restart nichts verliert
-                try:
-                    self.wm.save_state()
-                except Exception:
-                    pass
-            except Exception:
-                doi_addr = self.wm.primary_addresses.get("doi", "–")
+                self.wm.save_state()
+            except Exception as e:
+                logger.warning("Neue DOI-Adresse nicht gespeichert: %s", e)
+        if "receive" in self._pages:
+            self._zeige_empfang()
+
+    def _zeige_empfang(self):
+        """Zeigt die gewählte Empfangsadresse mit QR-Code."""
+        chain, waehrungen, netz, hinweis = self._EMPFANG[self._recv_wahl.get()]
+        adresse = self._recv_adressen.get(chain, "–")
+        self._recv_titel.configure(text=f"{waehrungen} · Netzwerk {netz}")
+        self._recv_addr.configure(text=group_addr(adresse))
+        self._recv_hinweis.configure(text=hinweis)
+        if chain == "doi":
+            self._recv_neu.pack(side="left", padx=5)
+            self._recv_index.configure(text=f"Adresse Nr. {self._recv_doi_index}")
         else:
-            doi_addr = self.wm.primary_addresses.get("doi", "–")
-            doi_idx = 0  # Standard-Adresse ist Index 0
+            self._recv_neu.pack_forget()
+            self._recv_index.configure(text="")
+        bild = self._qr_bild(adresse) if HAS_QR and adresse != "–" else None
+        if bild:
+            self._recv_qr.configure(image=bild, text="")
 
-        tron_addr = self.wm.primary_addresses.get("tron", "–")
-        eth_addr = self.wm.primary_addresses.get("eth", "–")
+    def _kopiere_empfang(self):
+        adresse = self._recv_adressen.get(self._EMPFANG[self._recv_wahl.get()][0])
+        if adresse and adresse != "–":
+            self._copy_to_clipboard(adresse)
 
-        self._recv_doi_frame["addr_label"].configure(text=doi_addr)
-        self._recv_tron_frame["addr_label"].configure(text=tron_addr)
-        self._recv_eth_frame["addr_label"].configure(text=eth_addr)
+    def _qr_bild(self, adresse):
+        """QR-Code als Bild, schon gezeigte Adressen aus dem Speicher."""
+        if adresse not in self._qr_speicher:
+            if len(self._qr_speicher) > 40:
+                self._qr_speicher.clear()
+            try:
+                qr = qrcode.make(adresse, box_size=8, border=3).get_image().convert("RGB")
+            except Exception as e:
+                logger.warning("QR-Code nicht erzeugt: %s", e)
+                return None
+            self._qr_speicher[adresse] = ctk.CTkImage(qr, size=(220, 220))
+        return self._qr_speicher[adresse]
 
-        # Index in der Ecke anzeigen (nur DOI)
-        if self._recv_doi_frame.get("index_label") is not None and doi_idx is not None:
-            self._recv_doi_frame["index_label"].configure(text=f"Adresse #{doi_idx}")
-
-        self._recv_doi_frame["copy_btn"].configure(
-            command=lambda a=doi_addr: self._copy_to_clipboard(a))
-        self._recv_tron_frame["copy_btn"].configure(
-            command=lambda: self._copy_to_clipboard(tron_addr))
-        self._recv_eth_frame["copy_btn"].configure(
-            command=lambda: self._copy_to_clipboard(eth_addr))
-
-        # Refresh-Button verdrahten (nur DOI hat einen)
-        refresh_btn = self._recv_doi_frame.get("refresh_btn")
-        if refresh_btn is not None:
-            refresh_btn.configure(command=lambda: self._update_receive_page(generate_new=True))
-
-        # QR-Codes generieren
-        if HAS_QR:
-            self._set_qr(self._recv_doi_frame["qr_label"], doi_addr)
-            self._set_qr(self._recv_tron_frame["qr_label"], tron_addr)
-            self._set_qr(self._recv_eth_frame["qr_label"], eth_addr)
-
-    def _set_qr(self, label, data):
-        try:
-            qr = qrcode.make(data, box_size=4, border=2)
-            qr = qr.resize((150, 150))
-            img = ImageTk.PhotoImage(qr)
-            label.configure(image=img, text="")
-            label._qr_img = img  # Referenz halten
-        except Exception:
-            pass
-
-    def _copy_to_clipboard(self, text):
+    def _copy_to_clipboard(self, inhalt):
         self.clipboard_clear()
-        self.clipboard_append(text)
-        self.conn_label.configure(text="📋 Kopiert!", text_color=COLOR_SUCCESS)
-        self.after(2000, lambda: self.conn_label.configure(
-            text=self._get_conn_text(), text_color=COLOR_TEXT_DIM))
+        self.clipboard_append(inhalt)
+        self._meldung("In die Zwischenablage kopiert")
 
     # ── Transaktionen ──
 
-    def _create_history_page(self):
-        page = ctk.CTkFrame(self.content, fg_color="transparent")
-        self._pages["history"] = page
+    # ── Transaktionen ──
 
-        # Header mit Titel und Filter
-        header = ctk.CTkFrame(page, fg_color="transparent")
-        header.pack(fill="x", pady=(5, 10))
-
-        ctk.CTkLabel(
-            header, text="Transaktionen",
-            font=ctk.CTkFont(size=22, weight="bold"),
-            text_color=COLOR_TEXT, anchor="w",
-        ).pack(side="left")
-
-        ctk.CTkButton(
-            header, text="🔄", width=35, height=35,
-            fg_color=COLOR_CARD, hover_color="#2a3a5c",
-            command=self._refresh_history_async,
-        ).pack(side="right")
-
+    def _create_history_page(self, page):
+        kopf = self._seitenkopf(page, "Transaktionen")
+        knopf(kopf, "", self._refresh_history_async, "neben", "laden", 34, width=40).pack(side="right")
         # v0.9.8: Export (CSV / Excel) je Wallet und Waehrung
-        ctk.CTkButton(
-            header, text="⬇  Export", width=100, height=35,
-            font=ctk.CTkFont(size=13),
-            fg_color=COLOR_CARD, hover_color="#2a3a5c",
-            border_width=1, border_color=COLOR_ACCENT,
-            command=self._open_export_dialog,
-        ).pack(side="right", padx=(0, 8))
+        knopf(kopf, "Exportieren", self._open_export_dialog, "neben", "speichern", 34,
+              width=120).pack(side="right", padx=(0, 8))
 
-        # Chain-Filter
-        self._hist_filter = ctk.CTkSegmentedButton(
-            page,
-            values=["Alle", "DOI", "TRX", "USDT", "ETH", "wDOI"],
-            font=ctk.CTkFont(size=13),
-            selected_color=COLOR_ACCENT,
-            selected_hover_color=COLOR_ACCENT_HOVER,
-            command=self._on_hist_filter,
-        )
-        self._hist_filter.set("Alle")
-        self._hist_filter.pack(fill="x", pady=(0, 10))
+        self._hist_filter = umschalter(page, ["Alle", *WAEHRUNGEN], self._on_hist_filter, 36,
+                                       COLOR_CARD)
+        self._hist_filter.pack(fill="x", pady=(0, 6))
 
         # Statuszeile: Laden und Fehler, ohne die Liste zu loeschen
-        self._hist_status = ctk.CTkLabel(
-            page, text="", font=ctk.CTkFont(size=12), text_color=COLOR_WARNING,
-            anchor="w", justify="left", wraplength=700, height=18,
-        )
-        self._hist_status.pack(fill="x")
-
-        # Scrollbare Transaktionsliste
-        self._hist_scroll = ctk.CTkScrollableFrame(page, fg_color="transparent")
-        self._hist_scroll.pack(fill="both", expand=True)
-
-        # Interner Cache
-        self._hist_data = {}  # {chain: [tx, ...]}
-        self._hist_shown = self.HISTORY_CARDS
+        self._hist_status = text(page, self._hist_status_text, 12, farbe=COLOR_WARNING,
+                                 umbruch=True, height=20)
+        self._hist_status.pack(fill="x", pady=(0, 4))
+        self._hist_liste = UmsatzListe(page, self._zeige_tx)
+        self._hist_liste.pack(fill="both", expand=True)
 
     def _on_hist_filter(self, value):
         """Filter gewechselt → Anzeige aktualisieren."""
-        self._hist_shown = self.HISTORY_CARDS
         self._render_history()
 
     def _refresh_history_async(self, force=False):
@@ -1767,7 +1704,7 @@ class WalletApp(ctk.CTk):
         slot_idx = self._active_slot
 
         # Vorhandene Eintraege bleiben waehrend des Ladens sichtbar
-        self._update_hist_status("⏳ Lade Transaktionen...")
+        self._update_hist_status("Transaktionen werden geladen …")
         self._render_history(keep_scroll=True)
         threading.Thread(
             target=self._load_history, args=(slot_idx, gen), daemon=True
@@ -1775,7 +1712,9 @@ class WalletApp(ctk.CTk):
 
     def _update_hist_status(self, text):
         """Zeigt Status-Text über der Transaktionsliste."""
-        self._hist_status.configure(text=text)
+        self._hist_status_text = text
+        if "history" in self._pages:
+            self._hist_status.configure(text=text)
 
     def _load_history(self, slot_idx=None, gen=None):
         """
@@ -1790,8 +1729,11 @@ class WalletApp(ctk.CTk):
             slot_idx = self._active_slot
         slot = self._wallet_slots[slot_idx]
         wm = slot["wm"]
-        old = {k: v for k, v in (slot.get("hist_data") or {}).items()
-               if not k.startswith("_")}
+        # Auch einen noch laufenden, abgeloesten Abruf uebernehmen, sonst wird die
+        # Liste beim Nachladen kurz kuerzer
+        old = {k: v for quelle in (slot.get("hist_data"),
+                                   self._hist_data if slot_idx == self._active_slot else None)
+               for k, v in (quelle or {}).items() if not k.startswith("_")}
 
         def _still_current():
             return (slot_idx == self._active_slot and slot["wm"] is wm
@@ -1840,8 +1782,8 @@ class WalletApp(ctk.CTk):
             self._hist_data = data
             incomplete = data.get("_incomplete")
             self._update_hist_status(
-                "⚠ Liste unvollständig – Abruf fehlgeschlagen für: "
-                + ", ".join(incomplete) + " (Netzwerk prüfen, 🔄 erneut laden)"
+                "Liste unvollständig, Abruf fehlgeschlagen für: "
+                + ", ".join(incomplete) + ". Bitte Netzwerk prüfen und neu laden."
                 if incomplete else "")
             self._render_history(keep_scroll=True)
 
@@ -1851,7 +1793,6 @@ class WalletApp(ctk.CTk):
     # 200; bei 20 fehlten aeltere Buchungen bzw. TRX-Transfers, wenn die
     # letzten 20 Konto-Eintraege USDT-Transfers waren). Export: alle Seiten.
     HISTORY_DISPLAY_LIMIT = 200
-    HISTORY_CARDS = 50  # Karten je Schritt ("Weitere anzeigen")
 
     def _fetch_history_data(self, wm, full: bool = False, status_cb=None,
                             chain_cb=None) -> dict:
@@ -2296,80 +2237,76 @@ class WalletApp(ctk.CTk):
         return our_addrs
 
     def _render_history(self, keep_scroll=False):
-        """Transaktionsliste rendern."""
-        canvas = getattr(self._hist_scroll, "_parent_canvas", None)
-        scroll_pos = canvas.yview()[0] if keep_scroll and canvas else 0
-        # Alte Einträge löschen
-        for widget in self._hist_scroll.winfo_children():
-            widget.destroy()
-
+        """Transaktionsliste anzeigen."""
+        if "history" not in self._pages:
+            return
         chain_filter = self._hist_filter.get()
 
         # Alle Transaktionen sammeln und normalisieren
         all_txs = []
         for chain, txs in self._hist_data.items():
-            if chain.startswith("_"):
+            if chain.startswith("_") or not isinstance(txs, list):
                 continue
             if chain_filter != "Alle" and chain.lower() != chain_filter.lower():
                 continue
-            if not isinstance(txs, list):
-                continue
-            for tx in txs:
-                normalized = self._normalize_tx(tx, chain)
-                if normalized:
-                    all_txs.append(normalized)
-                else:
-                    logger.debug(f"normalize returned None for {chain}: {str(tx)[:80]}")
+            all_txs.extend(n for n in (self._normalize_tx(tx, chain) for tx in txs) if n)
 
-        logger.debug(f"_render_history: filter={chain_filter}, chains={list(self._hist_data.keys())}, total_txs={len(all_txs)}")
-
-        # Unbestaetigte TXs mit aktuellem Timestamp versehen (damit sie oben stehen)
-        import time as _time
+        # Kopien: die geladenen Daten bleiben fuer Export und Vergleich unveraendert.
+        # Unbestaetigte ohne Zeit bekommen die aktuelle, damit sie oben stehen.
+        zeilen = []
         for tx in all_txs:
-            if tx.get("block", tx.get("height", 0)) == 0 and tx.get("timestamp", 0) == 0:
-                tx["timestamp"] = int(_time.time())
+            zeile = {**tx, **self._tx_beschreiben(tx)}
+            if zeile["offen"] and not tx.get("timestamp"):
+                zeile["timestamp"] = int(time.time())
+            zeilen.append(zeile)
+        zeilen.sort(key=lambda x: x.get("timestamp") or 0, reverse=True)
+        self._hist_liste.setzen(zeilen, self._empty_history_text(), halten=keep_scroll)
 
-        # Nach Zeitstempel sortieren (neueste zuerst)
-        all_txs.sort(key=lambda x: x.get("timestamp", 0), reverse=True)
+    def _tx_beschreiben(self, tx):
+        """Texte einer Transaktion fuer Liste und Einzelansicht."""
+        symbol_, richtung = tx.get("symbol", "?"), tx.get("direction", "unknown")
+        block = tx.get("block", tx.get("height", 0)) or 0
+        ts = tx.get("timestamp") or 0
+        offen = not tx.get("confirmed") and block <= 0
+        if offen:
+            stand = "Wartet auf Bestätigung"
+        else:
+            hoehe = self._block_heights.get("eth" if symbol_ in ("ETH", "wDOI") else "doi", 0)
+            stand = "Bestätigt"
+            if not tx.get("confirmed") and hoehe > 0 and hoehe - block + 1 < 100:
+                n = max(1, hoehe - block + 1)
+                stand = f"{n} Bestätigung" + ("en" if n > 1 else "")
+        kurz = stand
+        if ts > 0:
+            zeit = datetime.fromtimestamp(ts)
+            # In der Liste steht der Tag schon in der Zwischenueberschrift
+            kurz, stand = f"{zeit:%H:%M} · {stand}", f"{zeit:%d.%m.%Y, %H:%M} · {stand}"
+        elif block > 0:
+            kurz = stand = f"Block {block} · {stand}"
 
-        if not all_txs:
-            ctk.CTkLabel(
-                self._hist_scroll,
-                text=self._empty_history_text(),
-                font=ctk.CTkFont(size=14),
-                text_color=COLOR_TEXT_DIM,
-            ).pack(pady=30)
-            return
+        value = tx.get("value", 0) or 0
+        if value == 0 and richtung == "unknown":
+            betrag = f"– {symbol_}"
+        else:
+            vorzeichen = {"received": "+", "sent": "−"}.get(richtung, "")
+            betrag = f"{vorzeichen}{zahl(value)} {symbol_}"
 
-        # Transaktionen anzeigen
-        for tx in all_txs[:self._hist_shown]:
-            self._make_tx_card(self._hist_scroll, tx)
-        if len(all_txs) > self._hist_shown:
-            ctk.CTkButton(
-                self._hist_scroll, height=32, fg_color=COLOR_CARD, hover_color="#2a3a5c",
-                text=f"Weitere anzeigen ({self._hist_shown} von {len(all_txs)})",
-                command=self._show_more_history,
-            ).pack(pady=8)
-
-        # Scroll-Position setzen (oben bzw. beim Aktualisieren unveraendert)
-        if canvas:
-            self._hist_scroll.update_idletasks()
-            canvas.yview_moveto(scroll_pos)
-
-    def _show_more_history(self):
-        """Zeigt die naechsten bereits geladenen Transaktionen."""
-        self._hist_shown += self.HISTORY_CARDS
-        self._render_history(keep_scroll=True)
+        return {
+            "titel": {"received": f"{symbol_} empfangen", "sent": f"{symbol_} gesendet"}.get(
+                richtung, f"{symbol_}-Transaktion"),
+            "status": stand, "kurz": kurz, "offen": offen, "betrag": betrag,
+            "notiz": self._tx_notes.get(tx.get("hash", "")),
+        }
 
     def _empty_history_text(self):
         """Text der leeren Liste: Laden und Fehler nicht als 'keine' ausgeben."""
         if self._hist_loading:
-            return "⏳ Transaktionen werden geladen..."
+            return "Transaktionen werden geladen …"
         if not self.wm:
             return "Kein Wallet geladen."
         if self._hist_data.get("_incomplete"):
             return "Transaktionen konnten nicht vollständig geladen werden."
-        return "Keine Transaktionen gefunden."
+        return "Noch keine Transaktionen"
 
     def _normalize_tx(self, tx, chain, wm=None):
         """
@@ -2543,651 +2480,231 @@ class WalletApp(ctk.CTk):
         except Exception:
             return ""
 
-    def _make_tx_card(self, parent, tx):
-        """Erstellt eine Transaktions-Karte."""
-        symbol = tx.get("symbol", "?")
-        logger.debug(f"_make_tx_card: {symbol} {tx.get('direction','?')} {tx.get('value',0)}")
-                # Notiz vorhanden?
-        tx_hash_check = tx.get("hash", "")
-        has_note = tx_hash_check in self._tx_notes
-        card_height = 82 if has_note else 65
-        card = ctk.CTkFrame(parent, fg_color=COLOR_CARD, corner_radius=8, height=card_height)
-        card.pack(fill="x", pady=(0, 4))
-        card.pack_propagate(False)
-
-        inner = ctk.CTkFrame(card, fg_color="transparent")
-        inner.pack(fill="both", expand=True, padx=12, pady=8)
-
-        # Links: Richtung + Symbol
-        left = ctk.CTkFrame(inner, fg_color="transparent")
-        left.pack(side="left", fill="y")
-
-        direction = tx.get("direction", "sent")
-        arrow = "📥" if direction == "received" else "📤" if direction == "sent" else "🔗"
-        dir_color = COLOR_SUCCESS if direction == "received" else COLOR_ERROR if direction == "sent" else COLOR_TEXT_DIM
-        symbol = tx.get("symbol", "?")
-
-        # Symbol-Farbe
-        sym_colors = {
-            "DOI": COLOR_DOI, "TRX": COLOR_TRX, "USDT": COLOR_USDT,
-            "ETH": COLOR_ETH, "wDOI": COLOR_WDOI,
-        }
-        sym_color = sym_colors.get(symbol, COLOR_TEXT)
-
-        ctk.CTkLabel(
-            left, text=f"{arrow}  {symbol}",
-            font=ctk.CTkFont(size=13, weight="bold"),
-            text_color=sym_color,
-        ).pack(anchor="w")
-
-        # Zeitstempel
-        ts = tx.get("timestamp", 0)
-        if ts > 0:
-            from datetime import datetime
-            try:
-                dt = datetime.fromtimestamp(ts)
-                time_str = dt.strftime("%d.%m.%Y %H:%M")
-            except Exception:
-                time_str = "–"
-        else:
-            # Fallback: Block-Höhe anzeigen
-            block = tx.get("block", 0)
-            if block > 0:
-                time_str = f"Block {block}"
-            else:
-                time_str = "–"
-
-        # Bestaetigungs-Status ermitteln
-        block = tx.get("block", tx.get("height", 0))
-        symbol = tx.get("symbol", "?")
-        if tx.get("confirmed"):
-            confirm_str = "Bestaetigt"
-            confirm_color = COLOR_TEXT_DIM
-        elif not block or block < 0:
-            confirm_str = "Unbestaetigt"
-            confirm_color = COLOR_WARNING
-        else:
-            # Bestaetigungen berechnen
-            chain_key = "eth" if symbol in ("ETH", "wDOI") else "doi"
-            current_height = self._block_heights.get(chain_key, 0)
-            if current_height > 0 and block > 0:
-                confirmations = current_height - block + 1
-                if confirmations < 1:
-                    confirmations = 1
-                confirm_str = f"{confirmations} Best."
-            else:
-                confirm_str = "Bestaetigt"
-            confirm_color = COLOR_TEXT_DIM
-
-        ctk.CTkLabel(
-            left, text=f"{time_str}  ·  {confirm_str}",
-            font=ctk.CTkFont(size=11),
-            text_color=confirm_color,
-        ).pack(anchor="w")
-
-        # Rechts: Betrag
-        right = ctk.CTkFrame(inner, fg_color="transparent")
-        right.pack(side="right", fill="y")
-
-        value = tx.get("value", 0)
-        if value == 0 and direction == "unknown":
-            val_str = "–"
-            dir_color = COLOR_TEXT_DIM
-        else:
-            prefix = "+" if direction == "received" else "−"
-            val_str = f"{prefix}{value:.6f}" if value < 1000 else f"{prefix}{value:.2f}"
-
-        ctk.CTkLabel(
-            right, text=f"{val_str} {symbol}",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            text_color=dir_color,
-        ).pack(anchor="e")
-
-        # TX-Hash (gekuerzt) – klickbar zum Kopieren (v0.9.6)
-        tx_hash = tx.get("hash", "")
-        tx_hash_label = None
-        if tx_hash:
-            tx_hash_short = shorten_addr(tx_hash, 8)
-            tx_hash_label = ctk.CTkLabel(
-                right, text=tx_hash_short,
-                font=ctk.CTkFont(family="Consolas", size=10),
-                text_color=COLOR_TEXT_DIM,
-                cursor="hand2",
-            )
-            tx_hash_label.pack(anchor="e")
-
-        # Notiz anzeigen (falls vorhanden)
-        if tx_hash and tx_hash in self._tx_notes:
-            ctk.CTkLabel(
-                card, text=f"📝 {self._tx_notes[tx_hash]}",
-                font=ctk.CTkFont(size=10),
-                text_color=COLOR_ACCENT,
-                anchor="w",
-            ).pack(fill="x", padx=14, pady=(0, 4))
-
-        # Klick-Logik (v0.9.6 / Korrektur):
-        # Tkinter propagiert <Button-1> NICHT automatisch zu Parent-Widgets.
-        # Wir binden deshalb explizit rekursiv auf jedes Widget der Karte –
-        # mit dem TX-Hash-Label als Sonderfall (Hash kopieren).
-        if tx_hash:
-            def _on_hash_click(e, h=tx_hash, lbl=tx_hash_label,
-                               short=tx_hash_short if tx_hash_label else ""):
-                self._copy_to_clipboard(h)
-                try:
-                    lbl.configure(text="📋 kopiert!", text_color=COLOR_ACCENT)
-                    self.after(1500, lambda l=lbl, t=short:
-                               l.configure(text=t, text_color=COLOR_TEXT_DIM))
-                except Exception:
-                    pass
-                return "break"
-
-            def _on_card_click(e, h=tx_hash):
-                self._edit_tx_note(h)
-                return "break"
-
-            # Sonderfall: das TX-Hash-Label fängt selbst (eigener Handler)
-            if tx_hash_label is not None:
-                tx_hash_label.bind("<Button-1>", _on_hash_click)
-
-            # Alles übrige in der Karte → Notiz bearbeiten
-            def _bind_card_clicks(w, skip=tx_hash_label):
-                if w is skip:
-                    return
-                try:
-                    w.bind("<Button-1>", _on_card_click)
-                except Exception:
-                    pass
-                try:
-                    children = w.winfo_children()
-                except Exception:
-                    children = []
-                for c in children:
-                    _bind_card_clicks(c, skip)
-
-            _bind_card_clicks(card)
-
     # ── Exchange ──
 
-    def _create_exchange_page(self):
-        page = ctk.CTkFrame(self.content, fg_color="transparent")
-        self._pages["exchange"] = page
+    # ── Börse ──
 
-        # Scrollable container
-        scroll = ctk.CTkScrollableFrame(page, fg_color="transparent")
-        scroll.pack(fill="both", expand=True)
+    def _create_exchange_page(self, page):
+        kopf = self._seitenkopf(page, "Börse XT.com")
+        knopf(kopf, "Aktualisieren", self._refresh_exchange, "neben", "laden", 34,
+              width=130).pack(side="right")
+        scroll = self._scrollbereich(page)
 
-        ctk.CTkLabel(
-            scroll, text="XT.com Exchange",
-            font=ctk.CTkFont(size=22, weight="bold"),
-            text_color=COLOR_TEXT, anchor="w",
-        ).pack(fill="x", pady=(5, 10))
+        # Kurs
+        kurs = karte(scroll)
+        kurs.pack(fill="x", pady=(0, 12))
+        zeile = ctk.CTkFrame(kurs, fg_color="transparent")
+        zeile.pack(fill="x", padx=18, pady=(12, 0))
+        self._xt_price_label = text(zeile, "1 DOI = …", 24, True)
+        self._xt_price_label.pack(side="left")
+        self._xt_change_label = text(zeile, "", 14, True)
+        self._xt_change_label.pack(side="left", padx=14)
+        self._xt_stats_label = text(kurs, "", 12, farbe=COLOR_TEXT_DIM, umbruch=True)
+        self._xt_stats_label.pack(fill="x", padx=18)
+        self._dw_status_label = text(kurs, "", 12, farbe=COLOR_TEXT_DIM, umbruch=True)
+        self._dw_status_label.pack(fill="x", padx=18, pady=(0, 10))
 
-        # ── Preis-Card ──
-        price_card = ctk.CTkFrame(scroll, fg_color=COLOR_CARD, corner_radius=10)
-        price_card.pack(fill="x", pady=(0, 8))
+        spalten = ctk.CTkFrame(scroll, fg_color="transparent")
+        spalten.pack(fill="x")
+        spalten.grid_columnconfigure((0, 1), weight=1, uniform="s")
 
-        self._xt_price_label = ctk.CTkLabel(
-            price_card, text="DOI/USDT: –",
-            font=ctk.CTkFont(size=24, weight="bold"),
-            text_color=COLOR_DOI,
-        )
-        self._xt_price_label.pack(padx=15, pady=(12, 2))
+        # Links: Auftrag, ohne API-Schlüssel stattdessen der Weg dorthin
+        self._xt_auftrag = karte(spalten, "DOI kaufen oder verkaufen")
+        self._baue_auftrag(self._xt_auftrag)
+        self._xt_ohne_key = karte(
+            spalten, "Handeln einrichten")
+        text(self._xt_ohne_key, "Zum Handeln brauchst du ein Konto bei XT.com und dessen API-Schlüssel. "
+                                "Kurse und Orderbuch siehst du auch ohne.", 13, farbe=COLOR_TEXT_DIM,
+             umbruch=True).pack(fill="x", padx=18, pady=(2, 10))
+        knopf(self._xt_ohne_key, "Schlüssel eintragen", lambda: self._show_page("settings"), "haupt",
+              "schluessel", 40).pack(fill="x", padx=18, pady=(0, 18))
 
-        self._xt_stats_label = ctk.CTkLabel(
-            price_card, text="",
-            font=ctk.CTkFont(size=12),
-            text_color=COLOR_TEXT_DIM,
-        )
-        self._xt_stats_label.pack(padx=15, pady=(0, 10))
+        # Rechts: Orderbuch
+        buch = karte(spalten, "Orderbuch")
+        buch.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        self._ob_text = textfeld(buch, 290)
+        self._ob_text.pack(fill="both", expand=True, padx=12, pady=(2, 12))
+        self._ob_text.tag_config("verkauf", foreground=COLOR_ERROR)
+        self._ob_text.tag_config("kauf", foreground=COLOR_SUCCESS)
+        self._ob_text.tag_config("dim", foreground=COLOR_TEXT_DIM)
 
-        # ── Orderbuch ──
-        ob_frame = ctk.CTkFrame(scroll, fg_color=COLOR_CARD, corner_radius=10)
-        ob_frame.pack(fill="x", pady=(0, 8))
+        # Eigene Aufträge und Kontostand, nur mit API-Schlüssel sichtbar
+        self._xt_konto = ctk.CTkFrame(scroll, fg_color="transparent")
+        self._xt_konto.grid_columnconfigure((0, 1), weight=1, uniform="s")
+        offene = ctk.CTkFrame(self._xt_konto, fg_color=COLOR_CARD, corner_radius=RADIUS_CARD)
+        offene.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        zeile = ctk.CTkFrame(offene, fg_color="transparent")
+        zeile.pack(fill="x", padx=(18, 12), pady=(10, 2))
+        text(zeile, "Offene Orders", 14, True).pack(side="left")
+        knopf(zeile, "Alle stornieren", self._cancel_all_orders, "still", hoehe=28,
+              width=110).pack(side="right")
+        self._open_orders_text = textfeld(offene, 110)
+        self._open_orders_text.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        konto = karte(self._xt_konto, "Guthaben bei XT.com")
+        konto.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        self._xt_balance_text = textfeld(konto, 110)
+        self._xt_balance_text.pack(fill="both", expand=True, padx=12, pady=(0, 12))
 
-        ctk.CTkLabel(
-            ob_frame, text="Orderbuch",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            text_color=COLOR_TEXT, anchor="w",
-        ).pack(fill="x", padx=15, pady=(10, 5))
-
-        self._ob_text = ctk.CTkTextbox(
-            ob_frame, font=ctk.CTkFont(family="Consolas", size=12),
-            height=180, state="disabled",
-            fg_color="#141c2f",
-        )
-        self._ob_text.pack(fill="x", padx=10, pady=(0, 10))
-
-        # ── VWAP-Berechnung ──
-        vwap_frame = ctk.CTkFrame(scroll, fg_color=COLOR_CARD, corner_radius=10)
-        vwap_frame.pack(fill="x", pady=(0, 8))
-
-        ctk.CTkLabel(
-            vwap_frame, text="VWAP-Berechnung (Kauf/Verkauf-Simulation)",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            text_color=COLOR_TEXT, anchor="w",
-        ).pack(fill="x", padx=15, pady=(10, 5))
-
-        vwap_input = ctk.CTkFrame(vwap_frame, fg_color="transparent")
-        vwap_input.pack(fill="x", padx=15, pady=(0, 5))
-
-        self._vwap_side = ctk.CTkSegmentedButton(
-            vwap_input, values=["Kaufen", "Verkaufen"],
-            font=ctk.CTkFont(size=12), width=180,
-            selected_color=COLOR_ACCENT,
-        )
-        self._vwap_side.set("Kaufen")
+        # Preisrechner
+        self._xt_rechner = karte(scroll, "Preisrechner",
+                                 "Zeigt den Durchschnittspreis, den eine Menge beim aktuellen "
+                                 "Orderbuch wirklich kosten oder bringen würde.")
+        self._xt_rechner.pack(fill="x", pady=(12, 0))
+        zeile = ctk.CTkFrame(self._xt_rechner, fg_color="transparent")
+        zeile.pack(fill="x", padx=18)
+        self._vwap_side = umschalter(zeile, ["Kaufen", "Verkaufen"])
         self._vwap_side.pack(side="left", padx=(0, 10))
-
-        self._vwap_amount = ctk.CTkEntry(
-            vwap_input, height=32, width=120,
-            font=ctk.CTkFont(size=13),
-            placeholder_text="Menge DOI",
-        )
+        self._vwap_amount = feld(zeile, "Menge DOI", 140, 34)
         self._vwap_amount.pack(side="left", padx=(0, 10))
+        self._vwap_amount.bind("<Return>", lambda e: self._calc_vwap())
+        knopf(zeile, "Berechnen", self._calc_vwap, "neben", hoehe=34, width=100).pack(side="left")
+        self._vwap_result = text(self._xt_rechner, "", 13, farbe=COLOR_TEXT_DIM,
+                                 umbruch=True)
+        self._vwap_result.pack(fill="x", padx=18, pady=(6, 12))
+        self._zeige_boersenkonto()
 
-        ctk.CTkButton(
-            vwap_input, text="Berechnen", height=32, width=100,
-            font=ctk.CTkFont(size=12),
-            fg_color=COLOR_ACCENT, hover_color=COLOR_ACCENT_HOVER,
-            command=self._calc_vwap,
-        ).pack(side="left")
+    def _scrollbereich(self, page):
+        scroll = ctk.CTkScrollableFrame(
+            page, fg_color="transparent", corner_radius=0, scrollbar_button_color=COLOR_LINE,
+            scrollbar_button_hover_color=COLOR_TEXT_DIM)
+        scroll.pack(fill="both", expand=True)
+        return scroll
 
-        self._vwap_result = ctk.CTkLabel(
-            vwap_frame, text="",
-            font=ctk.CTkFont(size=12),
-            text_color=COLOR_TEXT_DIM, anchor="w",
-        )
-        self._vwap_result.pack(fill="x", padx=15, pady=(0, 10))
+    def _baue_auftrag(self, k):
+        """Formular für eine Order."""
+        self._order_side = umschalter(k, ["Kaufen", "Verkaufen"], lambda _: self._order_anzeigen(), 38)
+        self._order_side.pack(fill="x", padx=18, pady=(6, 8))
+        self._order_type = umschalter(k, ["Limit", "Markt"], lambda _: self._order_anzeigen())
+        self._order_type.pack(fill="x", padx=18, pady=(0, 6))
+        raster = ctk.CTkFrame(k, fg_color="transparent")
+        raster.pack(fill="x", padx=18)
+        raster.grid_columnconfigure((0, 1), weight=1, uniform="f")
+        text(raster, "Menge in DOI", 12, farbe=COLOR_TEXT_DIM).grid(row=0, column=0, sticky="w")
+        text(raster, "Preis in USDT je DOI", 12, farbe=COLOR_TEXT_DIM).grid(
+            row=0, column=1, sticky="w", padx=(8, 0))
+        self._order_quantity = feld(raster, "0")
+        self._order_quantity.grid(row=1, column=0, sticky="ew")
+        self._order_price = feld(raster, "0,00000")
+        self._order_price.grid(row=1, column=1, sticky="ew", padx=(8, 0))
+        for eintrag in (self._order_quantity, self._order_price):
+            eintrag.bind("<KeyRelease>", lambda e: self._order_anzeigen())
+        self._order_total = text(k, "", 13, farbe=COLOR_TEXT_DIM, height=24)
+        self._order_total.pack(fill="x", padx=18, pady=(4, 0))
+        self._order_btn = knopf(k, "", self._place_order, "haupt", hoehe=42)
+        self._order_btn.pack(fill="x", padx=18, pady=(4, 4))
+        self._order_status = text(k, "", 12, farbe=COLOR_TEXT_DIM, umbruch=True)
+        self._order_status.pack(fill="x", padx=18, pady=(0, 10))
+        self._order_anzeigen()
 
-        # ── XT.com Kontosaldo ──
-        bal_frame = ctk.CTkFrame(scroll, fg_color=COLOR_CARD, corner_radius=10)
-        bal_frame.pack(fill="x", pady=(0, 8))
+    def _order_anzeigen(self):
+        """Knopf und Gesamtwert an die Eingaben anpassen."""
+        limit = self._order_type.get() == "Limit"
+        self._order_btn.configure(
+            text="DOI kaufen" if self._order_side.get() == "Kaufen" else "DOI verkaufen")
+        self._order_price.configure(state="normal" if limit else "disabled")
+        try:
+            gesamt = zahl_lesen(self._order_quantity.get()) * zahl_lesen(self._order_price.get())
+            inhalt = f"Gesamt: {zahl(gesamt, 4)} USDT"
+        except ValueError:
+            inhalt = "Gesamt: –"
+        self._order_total.configure(
+            text=inhalt if limit else "Zum aktuellen Marktpreis, Erlös vorher nicht bekannt")
 
-        ctk.CTkLabel(
-            bal_frame, text="XT.com Kontosaldo",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            text_color=COLOR_TEXT, anchor="w",
-        ).pack(fill="x", padx=15, pady=(10, 5))
-
-        self._xt_balance_text = ctk.CTkTextbox(
-            bal_frame, font=ctk.CTkFont(family="Consolas", size=12),
-            height=100, state="disabled",
-            fg_color="#141c2f",
-        )
-        self._xt_balance_text.pack(fill="x", padx=10, pady=(0, 10))
-
-        # ── Order erstellen ──
-        order_frame = ctk.CTkFrame(scroll, fg_color=COLOR_CARD, corner_radius=10)
-        order_frame.pack(fill="x", pady=(0, 8))
-
-        ctk.CTkLabel(
-            order_frame, text="Order erstellen (DOI/USDT)",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            text_color=COLOR_TEXT, anchor="w",
-        ).pack(fill="x", padx=15, pady=(10, 5))
-
-        order_row1 = ctk.CTkFrame(order_frame, fg_color="transparent")
-        order_row1.pack(fill="x", padx=15, pady=(0, 5))
-
-        self._order_side = ctk.CTkSegmentedButton(
-            order_row1, values=["BUY", "SELL"],
-            font=ctk.CTkFont(size=12), width=140,
-            selected_color=COLOR_SUCCESS,
-        )
-        self._order_side.set("BUY")
-        self._order_side.pack(side="left", padx=(0, 10))
-
-        self._order_type = ctk.CTkSegmentedButton(
-            order_row1, values=["LIMIT", "MARKET"],
-            font=ctk.CTkFont(size=12), width=160,
-            selected_color=COLOR_ACCENT,
-        )
-        self._order_type.set("LIMIT")
-        self._order_type.pack(side="left")
-
-        order_row2 = ctk.CTkFrame(order_frame, fg_color="transparent")
-        order_row2.pack(fill="x", padx=15, pady=(0, 5))
-
-        ctk.CTkLabel(order_row2, text="Preis:", font=ctk.CTkFont(size=12),
-                      text_color=COLOR_TEXT_DIM).pack(side="left")
-        self._order_price = ctk.CTkEntry(
-            order_row2, height=30, width=120,
-            font=ctk.CTkFont(size=12), placeholder_text="0.00000",
-        )
-        self._order_price.pack(side="left", padx=(5, 15))
-
-        ctk.CTkLabel(order_row2, text="Menge:", font=ctk.CTkFont(size=12),
-                      text_color=COLOR_TEXT_DIM).pack(side="left")
-        self._order_quantity = ctk.CTkEntry(
-            order_row2, height=30, width=120,
-            font=ctk.CTkFont(size=12), placeholder_text="0.00",
-        )
-        self._order_quantity.pack(side="left", padx=(5, 0))
-
-        order_row3 = ctk.CTkFrame(order_frame, fg_color="transparent")
-        order_row3.pack(fill="x", padx=15, pady=(0, 8))
-
-        ctk.CTkButton(
-            order_row3, text="📝 Order aufgeben", height=35,
-            font=ctk.CTkFont(size=13, weight="bold"),
-            fg_color=COLOR_ACCENT, hover_color=COLOR_ACCENT_HOVER,
-            command=self._place_order,
-        ).pack(side="left", padx=(0, 10))
-
-        self._order_status = ctk.CTkLabel(
-            order_row3, text="",
-            font=ctk.CTkFont(size=12),
-            text_color=COLOR_TEXT_DIM,
-        )
-        self._order_status.pack(side="left", fill="x")
-
-        # ── Offene Orders ──
-        open_frame = ctk.CTkFrame(scroll, fg_color=COLOR_CARD, corner_radius=10)
-        open_frame.pack(fill="x", pady=(0, 8))
-
-        open_header = ctk.CTkFrame(open_frame, fg_color="transparent")
-        open_header.pack(fill="x", padx=15, pady=(10, 5))
-
-        ctk.CTkLabel(
-            open_header, text="Offene Orders",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            text_color=COLOR_TEXT, anchor="w",
-        ).pack(side="left")
-
-        ctk.CTkButton(
-            open_header, text="❌ Alle stornieren", height=28, width=130,
-            font=ctk.CTkFont(size=11),
-            fg_color=COLOR_ERROR, hover_color="#cc3344",
-            command=self._cancel_all_orders,
-        ).pack(side="right")
-
-        self._open_orders_text = ctk.CTkTextbox(
-            open_frame, font=ctk.CTkFont(family="Consolas", size=12),
-            height=80, state="disabled",
-            fg_color="#141c2f",
-        )
-        self._open_orders_text.pack(fill="x", padx=10, pady=(0, 10))
-
-        # ── Deposit/Withdrawal Status ──
-        dw_frame = ctk.CTkFrame(scroll, fg_color=COLOR_CARD, corner_radius=10)
-        dw_frame.pack(fill="x", pady=(0, 8))
-
-        ctk.CTkLabel(
-            dw_frame, text="Deposit/Withdrawal Status",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            text_color=COLOR_TEXT, anchor="w",
-        ).pack(fill="x", padx=15, pady=(10, 5))
-
-        self._dw_status_label = ctk.CTkLabel(
-            dw_frame, text="",
-            font=ctk.CTkFont(size=12),
-            text_color=COLOR_TEXT_DIM, anchor="w",
-            wraplength=600, justify="left",
-        )
-        self._dw_status_label.pack(fill="x", padx=15, pady=(0, 10))
-
-        # ── Aktualisieren-Button ──
-        ctk.CTkButton(
-            scroll, text="🔄  Alles aktualisieren",
-            font=ctk.CTkFont(size=13),
-            height=35, width=180,
-            fg_color=COLOR_CARD, hover_color="#2a3a5c",
-            border_width=1, border_color=COLOR_ACCENT,
-            command=self._refresh_exchange,
-        ).pack(pady=(5, 15))
+    def _zeige_boersenkonto(self):
+        """Auftrag und Konto nur zeigen, wenn API-Schlüssel hinterlegt sind."""
+        mit_key = bool(self.xt and self.xt.has_credentials)
+        zeigen, verbergen = ((self._xt_auftrag, self._xt_ohne_key) if mit_key
+                             else (self._xt_ohne_key, self._xt_auftrag))
+        verbergen.grid_forget()
+        zeigen.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        if mit_key:
+            self._xt_konto.pack(fill="x", pady=(12, 0), before=self._xt_rechner)
+        else:
+            self._xt_konto.pack_forget()
 
     # ── Info/Settings ──
 
-    def _create_settings_page(self):
-        page = ctk.CTkFrame(self.content, fg_color="transparent")
-        self._pages["settings"] = page
+    # ── Einstellungen ──
 
-        scroll = ctk.CTkScrollableFrame(page, fg_color="transparent")
-        scroll.pack(fill="both", expand=True)
+    def _create_settings_page(self, page):
+        self._seitenkopf(page, "Einstellungen")
+        scroll = self._scrollbereich(page)
 
-        ctk.CTkLabel(
-            scroll, text="Einstellungen & Info",
-            font=ctk.CTkFont(size=22, weight="bold"),
-            text_color=COLOR_TEXT, anchor="w",
-        ).pack(fill="x", pady=(5, 10))
+        def _zeile(eltern, name, hinweis):
+            z = ctk.CTkFrame(eltern, fg_color="transparent")
+            z.pack(fill="x", padx=18, pady=4)
+            z.grid_columnconfigure(0, weight=1)
+            text(z, name, 13, height=20).grid(row=0, column=0, sticky="w")
+            text(z, hinweis, 12, farbe=COLOR_TEXT_DIM, height=18, justify="left",
+                 wraplength=430).grid(row=1, column=0, sticky="w")
+            return z
 
-        # ── API-Keys ──
-        api_frame = ctk.CTkFrame(scroll, fg_color=COLOR_CARD, corner_radius=10)
-        api_frame.pack(fill="x", pady=(0, 10))
+        # ── Schutz beim Senden ──
+        k = karte(scroll, "Schutz beim Senden")
+        k.pack(fill="x", pady=(0, 12))
+        z = _zeile(k, "Tageslimit in EUR", "Warnt, wenn du an einem Tag mehr sendest. 0 schaltet es aus.")
+        self._limit_entry = feld(z, "0", 110, 34)
+        self._limit_entry.grid(row=0, column=1, rowspan=2)
+        if self._daily_limit_eur > 0:
+            self._limit_entry.insert(0, zahl(self._daily_limit_eur, 2, 0).replace("\u202f", ""))
+        z = _zeile(k, "Bedenkzeit in Sekunden", "So lange kannst du eine bestätigte Sendung noch abbrechen.")
+        self._undo_var = ctk.StringVar(value=str(self._undo_seconds))
+        self._undo_menu = umschalter(z, ["0", "10", "30", "60"], variable=self._undo_var)
+        self._undo_menu.set(str(self._undo_seconds))
+        self._undo_menu.grid(row=0, column=1, rowspan=2)
+        self._safety_status = self._speicherzeile(k, "Speichern", self._save_safety_ui)
 
-        ctk.CTkLabel(
-            api_frame, text="🔑  API-Schlüssel",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            text_color=COLOR_TEXT, anchor="w",
-        ).pack(fill="x", padx=15, pady=(10, 8))
+        # ── Sicherung ──
+        k = karte(scroll, "Sicherung")
+        k.pack(fill="x", pady=(0, 12))
+        z = _zeile(k, "Seed-Wörter", "Damit stellst du dein Wallet auf jedem PC wieder her.")
+        knopf(z, "Anzeigen", self._show_seed_phrase, "neben", "auge", 34, width=130).grid(
+            row=0, column=1, rowspan=2)
+        z = _zeile(k, "Wallet-Datei", "Schreibt das Wallet neu auf die Festplatte.")
+        knopf(z, "Speichern", self._save_wallet, "neben", "speichern", 34, width=130).grid(
+            row=0, column=1, rowspan=2)
+        self._wallet_info_label = text(k, "", 12, farbe=COLOR_TEXT_DIM, umbruch=True)
+        self._wallet_info_label.pack(fill="x", padx=18, pady=(0, 8))
 
-        # TronGrid
-        ctk.CTkLabel(
-            api_frame, text="TronGrid API-Key:",
-            font=ctk.CTkFont(size=12), text_color=COLOR_TEXT_DIM, anchor="w",
-        ).pack(fill="x", padx=15, pady=(0, 2))
-
-        self._tron_api_entry = ctk.CTkEntry(
-            api_frame, height=32, font=ctk.CTkFont(size=12),
-            placeholder_text="TronGrid API-Key eingeben...",
-        )
-        self._tron_api_entry.pack(fill="x", padx=15, pady=(0, 8))
-
-        # XT.com API-Key
-        ctk.CTkLabel(
-            api_frame, text="XT.com API-Key:",
-            font=ctk.CTkFont(size=12), text_color=COLOR_TEXT_DIM, anchor="w",
-        ).pack(fill="x", padx=15, pady=(0, 2))
-
-        self._xt_key_entry = ctk.CTkEntry(
-            api_frame, height=32, font=ctk.CTkFont(size=12),
-            placeholder_text="XT.com API-Key eingeben...",
-        )
-        self._xt_key_entry.pack(fill="x", padx=15, pady=(0, 8))
-
-        # XT.com API-Secret
-        ctk.CTkLabel(
-            api_frame, text="XT.com API-Secret:",
-            font=ctk.CTkFont(size=12), text_color=COLOR_TEXT_DIM, anchor="w",
-        ).pack(fill="x", padx=15, pady=(0, 2))
-
-        self._xt_secret_entry = ctk.CTkEntry(
-            api_frame, height=32, font=ctk.CTkFont(size=12),
-            show="●",
-            placeholder_text="XT.com API-Secret eingeben...",
-        )
-        self._xt_secret_entry.pack(fill="x", padx=15, pady=(0, 8))
-
-        # Speichern-Button
-        api_btn_frame = ctk.CTkFrame(api_frame, fg_color="transparent")
-        api_btn_frame.pack(fill="x", padx=15, pady=(0, 10))
-
-        ctk.CTkButton(
-            api_btn_frame, text="💾  API-Keys speichern",
-            height=35, font=ctk.CTkFont(size=13),
-            fg_color=COLOR_ACCENT, hover_color=COLOR_ACCENT_HOVER,
-            command=self._save_api_keys,
-        ).pack(side="left", padx=(0, 10))
-
-        self._api_status = ctk.CTkLabel(
-            api_btn_frame, text="",
-            font=ctk.CTkFont(size=12),
-            text_color=COLOR_TEXT_DIM,
-        )
-        self._api_status.pack(side="left")
-
-        # Aktuelle Keys laden
+        # ── API-Schlüssel ──
+        k = karte(scroll, "API-Schlüssel",
+                  "Freiwillig. TronGrid macht Abfragen für TRX und USDT zuverlässiger, XT.com brauchst "
+                  "du nur zum Handeln. Die Schlüssel stehen lesbar in config/config.yaml.")
+        k.pack(fill="x", pady=(0, 12))
+        eintraege = []
+        for name, geheim in (("TronGrid API-Key", False), ("XT.com API-Key", False),
+                             ("XT.com API-Secret", True)):
+            text(k, name, 12, farbe=COLOR_TEXT_DIM).pack(fill="x", padx=18)
+            e = feld(k, hoehe=34, font=(MONO, 13), **({"show": "●"} if geheim else {}))
+            e.pack(fill="x", padx=18, pady=(0, 6))
+            eintraege.append(e)
+        self._tron_api_entry, self._xt_key_entry, self._xt_secret_entry = eintraege
+        self._api_status = self._speicherzeile(k, "Schlüssel speichern", self._save_api_keys)
         self._load_api_keys_into_fields()
 
-        # ── App-Info ──
-        info_card = ctk.CTkFrame(scroll, fg_color=COLOR_CARD, corner_radius=10)
-        info_card.pack(fill="x", pady=(0, 10))
+        # ── Hilfe ──
+        k = karte(scroll, "Hilfe")
+        k.pack(fill="x", pady=(0, 4))
+        z = _zeile(k, "Wallet-Diagnose", "Technische Einzelheiten und Tiefensuche, wenn Guthaben fehlt.")
+        knopf(z, "Starten", self._show_debug_info, "neben", "suche", 34, width=130).grid(
+            row=0, column=1, rowspan=2)
+        z = _zeile(k, f"{APP_NAME} {APP_VERSION}", f"{COPYRIGHT} · {LICENSE_INFO}")
+        knopf(z, "GitHub", self._open_github, "neben", hoehe=34, width=130).grid(
+            row=0, column=1, rowspan=2)
+        ctk.CTkFrame(k, height=8, fg_color="transparent").pack()
 
-        ctk.CTkLabel(
-            info_card, text="ℹ️  App-Info",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            text_color=COLOR_TEXT, anchor="w",
-        ).pack(fill="x", padx=15, pady=(10, 5))
+    def _speicherzeile(self, k, beschriftung, befehl):
+        """Speichern-Knopf mit Rückmeldung daneben, gibt das Feld dafür zurück."""
+        z = ctk.CTkFrame(k, fg_color="transparent")
+        z.pack(fill="x", padx=18, pady=(6, 14))
+        knopf(z, beschriftung, befehl, "haupt", width=150).pack(side="left")
+        rueckmeldung = text(z, "", 13)
+        rueckmeldung.pack(side="left", padx=12)
+        return rueckmeldung
 
-        info_items = [
-            ("App", f"{APP_NAME} v{APP_VERSION} (Beta)"),
-            ("Copyright", COPYRIGHT),
-            ("Lizenz", LICENSE_INFO),
-            ("GitHub", GITHUB_URL),
-            ("Chains", "DOI · TRX · USDT TRC-20 · ETH · wDOI ERC-20"),
-            ("Exchange", "XT.com (Spot)"),
-            ("Verschlüsselung", "AES-256-GCM · scrypt KDF"),
-            ("Hinweis", "⚠ Beta – bitte nur kleine Beträge verwalten!"),
-        ]
-
-        for key, val in info_items:
-            row = ctk.CTkFrame(info_card, fg_color="transparent")
-            row.pack(fill="x", padx=15, pady=3)
-            ctk.CTkLabel(
-                row, text=f"{key}:", width=130,
-                font=ctk.CTkFont(size=13, weight="bold"),
-                text_color=COLOR_TEXT_DIM, anchor="w",
-            ).pack(side="left")
-            ctk.CTkLabel(
-                row, text=val,
-                font=ctk.CTkFont(size=13),
-                text_color=COLOR_TEXT, anchor="w",
-            ).pack(side="left", fill="x", expand=True)
-
-        # Extra padding
-        ctk.CTkLabel(info_card, text="").pack(pady=3)
-
-        # Wallet-Info
-        self._wallet_info_label = ctk.CTkLabel(
-            scroll, text="",
-            font=ctk.CTkFont(size=12),
-            text_color=COLOR_TEXT_DIM,
-            wraplength=600, justify="left",
-        )
-        self._wallet_info_label.pack(pady=(5, 0), anchor="w")
-
-        # Wallet speichern
-        ctk.CTkButton(
-            scroll, text="💾  Wallet speichern",
-            font=ctk.CTkFont(size=14),
-            height=38,
-            fg_color=COLOR_CARD, hover_color="#2a3a5c",
-            border_width=1, border_color=COLOR_ACCENT,
-            command=self._save_wallet,
-        ).pack(pady=(10, 10))
-
-        # ── Sicherheit ──
-        safety_card = ctk.CTkFrame(scroll, fg_color=COLOR_CARD, corner_radius=10)
-        safety_card.pack(fill="x", pady=(0, 10))
-
-        ctk.CTkLabel(
-            safety_card, text="🛡  Sicherheit",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            text_color=COLOR_TEXT, anchor="w",
-        ).pack(fill="x", padx=15, pady=(10, 8))
-
-        # Tageslimit
-        limit_row = ctk.CTkFrame(safety_card, fg_color="transparent")
-        limit_row.pack(fill="x", padx=15, pady=(0, 8))
-
-        ctk.CTkLabel(
-            limit_row, text="Tageslimit (EUR):",
-            font=ctk.CTkFont(size=12), text_color=COLOR_TEXT_DIM,
-        ).pack(side="left")
-
-        self._limit_entry = ctk.CTkEntry(
-            limit_row, width=100, height=30,
-            font=ctk.CTkFont(size=12),
-            placeholder_text="0 = aus",
-        )
-        self._limit_entry.pack(side="left", padx=10)
-        if self._daily_limit_eur > 0:
-            self._limit_entry.insert(0, str(int(self._daily_limit_eur)))
-
-        ctk.CTkLabel(
-            limit_row, text="(0 = kein Limit)",
-            font=ctk.CTkFont(size=10), text_color=COLOR_TEXT_DIM,
-        ).pack(side="left")
-
-        # Undo-Timer
-        undo_row = ctk.CTkFrame(safety_card, fg_color="transparent")
-        undo_row.pack(fill="x", padx=15, pady=(0, 8))
-
-        ctk.CTkLabel(
-            undo_row, text="Undo-Timer (Sek.):",
-            font=ctk.CTkFont(size=12), text_color=COLOR_TEXT_DIM,
-        ).pack(side="left")
-
-        self._undo_var = ctk.StringVar(value=str(self._undo_seconds))
-        self._undo_menu = ctk.CTkOptionMenu(
-            undo_row, width=80, height=30,
-            values=["0", "10", "30", "60"],
-            variable=self._undo_var,
-            font=ctk.CTkFont(size=12),
-            fg_color=COLOR_BG,
-        )
-        self._undo_menu.pack(side="left", padx=10)
-
-        ctk.CTkLabel(
-            undo_row, text="(0 = sofort senden)",
-            font=ctk.CTkFont(size=10), text_color=COLOR_TEXT_DIM,
-        ).pack(side="left")
-
-        # Speichern
-        ctk.CTkButton(
-            safety_card, text="💾  Sicherheits-Einstellungen speichern",
-            height=32, font=ctk.CTkFont(size=12),
-            fg_color=COLOR_ACCENT, hover_color=COLOR_ACCENT_HOVER,
-            command=self._save_safety_ui,
-        ).pack(padx=15, pady=(0, 12))
-
-        # ── Debug / Diagnose ──
-        debug_card = ctk.CTkFrame(scroll, fg_color=COLOR_CARD, corner_radius=10)
-        debug_card.pack(fill="x", pady=(0, 10))
-
-        ctk.CTkLabel(
-            debug_card, text="🔍  Wallet-Diagnose",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            text_color=COLOR_TEXT, anchor="w",
-        ).pack(fill="x", padx=15, pady=(10, 5))
-
-        ctk.CTkLabel(
-            debug_card,
-            text="Zeigt technische Details zum Wallet-Status (fuer Fehlerbehebung).",
-            font=ctk.CTkFont(size=12),
-            text_color=COLOR_TEXT_DIM, anchor="w",
-        ).pack(fill="x", padx=15, pady=(0, 8))
-
-        ctk.CTkButton(
-            debug_card, text="🔍  Diagnose ausfuehren",
-            height=38, font=ctk.CTkFont(size=13),
-            fg_color="#2a4a6c", hover_color="#3a5a7c",
-            command=self._show_debug_info,
-        ).pack(padx=15, pady=(0, 12))
-
-        # ── Seed-Phrase anzeigen ──
-        seed_card = ctk.CTkFrame(scroll, fg_color=COLOR_CARD, corner_radius=10)
-        seed_card.pack(fill="x", pady=(0, 10))
-
-        ctk.CTkLabel(
-            seed_card, text="🔐  Seed-Phrase (Backup)",
-            font=ctk.CTkFont(size=14, weight="bold"),
-            text_color=COLOR_TEXT, anchor="w",
-        ).pack(fill="x", padx=15, pady=(10, 5))
-
-        ctk.CTkLabel(
-            seed_card,
-            text="Zeigt Ihre 24-Wort Seed-Phrase an. Passwort erforderlich.",
-            font=ctk.CTkFont(size=12),
-            text_color=COLOR_TEXT_DIM, anchor="w",
-        ).pack(fill="x", padx=15, pady=(0, 8))
-
-        ctk.CTkButton(
-            seed_card, text="👁  Seed-Phrase anzeigen",
-            height=38, font=ctk.CTkFont(size=13),
-            fg_color="#6B2737", hover_color="#8B3747",
-            command=self._show_seed_phrase,
-        ).pack(padx=15, pady=(0, 12))
+    def _open_github(self):
+        import webbrowser
+        webbrowser.open(GITHUB_URL)
 
     def _load_api_keys_into_fields(self):
         """Lädt gespeicherte API-Keys in die Eingabefelder."""
@@ -3206,416 +2723,182 @@ class WalletApp(ctk.CTk):
     def _save_api_keys(self):
         """Speichert API-Keys in config.yaml und aktualisiert Clients."""
         config = load_config()
-
         tron_key = self._tron_api_entry.get().strip()
         xt_key = self._xt_key_entry.get().strip()
         xt_secret = self._xt_secret_entry.get().strip()
 
-        if tron_key:
-            config.setdefault("tron", {})["api_key"] = tron_key
-        if xt_key or xt_secret:
-            config.setdefault("xt_com", {})
-            if xt_key:
-                config["xt_com"]["api_key"] = xt_key
-            if xt_secret:
-                config["xt_com"]["api_secret"] = xt_secret
+        # Ein geleertes Feld loescht den gespeicherten Schluessel
+        for bereich, name, wert in (("tron", "api_key", tron_key), ("xt_com", "api_key", xt_key),
+                                    ("xt_com", "api_secret", xt_secret)):
+            if wert or (config.get(bereich) or {}).get(name):
+                config[bereich] = {**(config.get(bereich) or {}), name: wert}
 
-        if save_config(config):
-            self._api_status.configure(
-                text="✅ Gespeichert! Neustart für volle Wirkung.",
-                text_color=COLOR_SUCCESS,
-            )
-            # XT-Client sofort aktualisieren
-            if XTClient and xt_key:
-                self.xt = XTClient(api_key=xt_key, api_secret=xt_secret)
-        else:
-            self._api_status.configure(
-                text="❌ Speichern fehlgeschlagen!",
-                text_color=COLOR_ERROR,
-            )
+        if not save_config(config):
+            self._api_status.configure(text="❌ Speichern fehlgeschlagen", text_color=COLOR_ERROR)
+            return
+        self._api_status.configure(
+            text=f"{OK} Gespeichert, TronGrid gilt ab dem nächsten Start", text_color=COLOR_SUCCESS)
+        # XT-Client in allen geoeffneten Wallets sofort aktualisieren
+        if XTClient:
+            self.xt = XTClient(api_key=xt_key, api_secret=xt_secret)
+            for slot in self._wallet_slots:
+                if slot["loaded"]:
+                    slot["xt"] = self.xt
 
     # ──────────────────────────────────────
     # Startup
     # ──────────────────────────────────────
 
+    # ── Start ──
+
     def _startup(self):
         """Startup-Prozess: Wallets laden mit Auto-Reload."""
-        # Tab-Konfiguration laden
         self._load_tab_config()
-        self._render_visible_tabs()
 
-        # Abwaertskompatibilitaet: alte wallet.dat als Slot 0
-        if os.path.exists(WALLET_FILE) and not os.path.exists("wallet-1.dat"):
-            self._wallet_slots[0]["dat_file"] = WALLET_FILE
+        self._wallets_finden()
+        self._update_tab_buttons()
 
-        # Pruefen ob zuvor geladene Wallets existieren
-        previous_wallets = []
-        for i, slot in enumerate(self._wallet_slots):
-            dat = slot.get("dat_file")
-            if dat and os.path.exists(dat) and slot.get("was_loaded", False):
-                previous_wallets.append((i, slot["name"], dat))
+        # Zuvor geoeffnete Wallets wieder oeffnen, sonst Startdialog
+        previous_wallets = [
+            (i, s["name"], s["dat_file"]) for i, s in enumerate(self._wallet_slots)
+            if s["dat_file"] and os.path.exists(s["dat_file"]) and s.get("was_loaded")]
+        if previous_wallets and self._reload_wallets(previous_wallets):
+            return
+        if not self._open_wallet_for_slot(0, auswahl=bool(previous_wallets)):
+            self._closing = True
+            self.destroy()
 
-        if previous_wallets:
-            # Auto-Reload Dialog anzeigen
-            if self._ask_reload(previous_wallets):
-                # Passwort pro Wallet abfragen und laden
-                if self._reload_wallets(previous_wallets):
-                    return  # Erfolgreich geladen
-                # Falls fehlgeschlagen, normaler Start
-
-        # Normaler Start: StartupDialog fuer Slot 0
-        self._normal_startup()
-
-    def _ask_reload(self, wallets):
-        """Fragt ob die zuletzt geoeffneten Wallets geladen werden sollen."""
-        dialog = ctk.CTkToplevel(self)
-        dialog.title(f"{APP_NAME} – Wallets laden")
-        dialog.geometry("460x280")
-        dialog.resizable(False, False)
-        dialog.configure(fg_color=COLOR_BG)
-        dialog.transient(self)
-        dialog.grab_set()
-
-        dialog._result = None
-
-        ctk.CTkLabel(
-            dialog, text="Letzte Wallets wiederherstellen?",
-            font=ctk.CTkFont(size=18, weight="bold"),
-            text_color=COLOR_ACCENT,
-        ).pack(pady=(25, 10))
-
-        # Liste der Wallets anzeigen
-        names = ", ".join([f"{name}" for _, name, _ in wallets])
-        ctk.CTkLabel(
-            dialog,
-            text=f"Beim letzten Mal waren folgende Wallets geladen:",
-            font=ctk.CTkFont(size=12),
-            text_color=COLOR_TEXT,
-        ).pack(pady=(5, 2))
-
-        ctk.CTkLabel(
-            dialog,
-            text=names,
-            font=ctk.CTkFont(size=13, weight="bold"),
-            text_color=COLOR_TEXT,
-            wraplength=400,
-        ).pack(pady=(2, 15))
-
-        btn_frame = ctk.CTkFrame(dialog, fg_color="transparent")
-        btn_frame.pack(fill="x", padx=40)
-
-        def yes():
-            dialog._result = True
-            dialog.destroy()
-
-        def no():
-            dialog._result = False
-            dialog.destroy()
-
-        ctk.CTkButton(
-            btn_frame, text="Ja, alle laden",
-            font=ctk.CTkFont(size=15, weight="bold"),
-            height=45,
-            fg_color=COLOR_ACCENT,
-            hover_color=COLOR_ACCENT_HOVER,
-            command=yes,
-        ).pack(fill="x", pady=(0, 10))
-
-        ctk.CTkButton(
-            btn_frame, text="Nein, neu starten",
-            font=ctk.CTkFont(size=14),
-            height=40,
-            fg_color=COLOR_CARD,
-            hover_color="#2a3a5c",
-            border_width=1,
-            border_color=COLOR_ACCENT,
-            command=no,
-        ).pack(fill="x")
-
-        self.wait_window(dialog)
-        return dialog._result is True
-
-    def _ask_password_for_wallet(self, wallet_name, dat_file):
-        """Fragt das Passwort fuer ein bestimmtes Wallet ab."""
-        dialog = ctk.CTkToplevel(self)
-        dialog.title(f"Passwort – {wallet_name}")
-        dialog.geometry("420x200")
-        dialog.resizable(False, False)
-        dialog.configure(fg_color=COLOR_BG)
-        dialog.transient(self)
-        dialog.grab_set()
-
-        dialog._password = None
-
-        ctk.CTkLabel(
-            dialog,
-            text=f"Passwort fuer {wallet_name}:",
-            font=ctk.CTkFont(size=15, weight="bold"),
-            text_color=COLOR_TEXT,
-        ).pack(pady=(20, 5))
-
-        ctk.CTkLabel(
-            dialog,
-            text=f"Datei: {dat_file}",
-            font=ctk.CTkFont(size=11),
-            text_color=COLOR_TEXT_DIM,
-        ).pack(pady=(0, 10))
-
-        pw_entry = ctk.CTkEntry(
-            dialog, show="*", width=300, height=38,
-            font=ctk.CTkFont(size=14),
-            placeholder_text="Passwort eingeben...",
-        )
-        pw_entry.pack(pady=5)
-
-        def confirm(event=None):
-            pw = pw_entry.get().strip()
-            if pw:
-                dialog._password = pw
-                dialog.destroy()
-
-        def skip():
-            dialog._password = None
-            dialog.destroy()
-
-        pw_entry.bind("<Return>", confirm)
-
-        btn_frame = ctk.CTkFrame(dialog, fg_color="transparent")
-        btn_frame.pack(fill="x", padx=40, pady=10)
-
-        ctk.CTkButton(
-            btn_frame, text="Entsperren", height=36,
-            fg_color=COLOR_ACCENT, hover_color=COLOR_ACCENT_HOVER,
-            command=confirm,
-        ).pack(side="left", expand=True, fill="x", padx=(0, 5))
-
-        ctk.CTkButton(
-            btn_frame, text="Ueberspringen", height=36,
-            fg_color=COLOR_CARD, hover_color="#2a3a5c",
-            border_width=1, border_color=COLOR_ACCENT,
-            command=skip,
-        ).pack(side="right", expand=True, fill="x", padx=(5, 0))
-
-        dialog.after(100, pw_entry.focus_set)
-        self.wait_window(dialog)
-        return dialog._password
+    def _wallets_finden(self):
+        """
+        Traegt vorhandene Wallet-Dateien ein, wenn noch keine bekannt ist, zum
+        Beispiel nach dem Umzug auf einen anderen PC ohne tab_config.json.
+        """
+        if any(s["dat_file"] for s in self._wallet_slots):
+            return
+        namen = [WALLET_FILE] + [f"wallet-{i+1}.dat" for i in range(MAX_WALLET_SLOTS)]
+        for slot, name in zip(self._wallet_slots, filter(os.path.exists, namen)):
+            slot["dat_file"] = name
 
     def _reload_wallets(self, wallets):
-        """Laedt alle zuvor geoeffneten Wallets mit Passwort-Abfrage."""
-        config = load_config()
-        tron_api_key = config.get("tron", {}).get("api_key", "")
-        xt_conf = config.get("xt_com", {})
+        """Öffnet die Wallets vom letzten Mal, fragt je Wallet das Passwort ab."""
+        gemeinsam, offene = None, []
+        for n, (slot_idx, wallet_name, dat_file) in enumerate(wallets):
+            geladen = {}
 
-        loaded_any = False
-        first_loaded_slot = None
+            def _oeffnen(password, datei=dat_file, ziel=geladen):
+                ziel.update(self._wallet_herstellen("load", {"path": datei, "password": password}))
 
-        for slot_idx, wallet_name, dat_file in wallets:
-            password = self._ask_password_for_wallet(wallet_name, dat_file)
+            if gemeinsam is not None:
+                self.conn_label.configure(text=f"Öffne {wallet_name} …")
+                self.update_idletasks()
+                try:
+                    _oeffnen(gemeinsam)
+                except Exception as e:
+                    # Anderes Passwort: unten ganz normal abfragen
+                    logger.debug("Gemeinsames Passwort passt nicht: %s", type(e).__name__)
+            if not geladen:
+                dialog = EntsperrDialog(self, wallet_name, dat_file, _oeffnen,
+                                        mehrere=n + 1 < len(wallets) and gemeinsam is None)
+                self.wait_window(dialog)
+                if dialog.ergebnis == "anderes":
+                    if offene:
+                        self.after(100, self._add_wallet)
+                    break
+                if dialog.fuer_alle:
+                    gemeinsam = dialog.passwort
+            if geladen:
+                self._slot_belegen(slot_idx, geladen["wm"], dat_file)
+                offene.append(slot_idx)
+                self._update_tab_buttons()
 
-            if password is None:
-                # Uebersprungen
-                continue
-
-            try:
-                wm = WalletManager(tron_api_key=tron_api_key)
-                wm.load(dat_file, password)
-
-                slot = self._wallet_slots[slot_idx]
-                slot["wm"] = wm
-                slot["dat_file"] = dat_file
-                slot["loaded"] = True
-                slot["hist_data"] = {}
-                slot["balances"] = {"doi": 0, "trx": 0, "usdt": 0, "eth": 0, "wdoi": 0}
-                slot["bal_status"] = {}
-                slot["doi_connected"] = False
-                slot["price_doi"] = 0.0
-
-                if XTClient:
-                    slot["xt"] = XTClient(
-                        api_key=xt_conf.get("api_key", ""),
-                        api_secret=xt_conf.get("api_secret", ""),
-                    )
-
-                if first_loaded_slot is None:
-                    first_loaded_slot = slot_idx
-
-                loaded_any = True
-
-            except Exception as e:
-                self._show_error(f"Fehler beim Laden von {wallet_name}: {e}")
-                continue
-
-        if loaded_any:
-            # Ersten geladenen Slot aktivieren
-            self._active_slot = first_loaded_slot
-            slot = self._wallet_slots[first_loaded_slot]
-            self.wm = slot["wm"]
-            self.xt = slot.get("xt")
-            self._balances = slot["balances"].copy()
-            self._bal_status = dict(slot.get("bal_status", {}))
-            self._doi_connected = slot["doi_connected"]
-            self._price_doi = slot["price_doi"]
-
-            self._update_tab_buttons()
-            self._save_tab_config()
-            self._update_addresses()
-            self._update_receive_page()
-
-            # Verbindungen fuer alle geladenen Wallets im Hintergrund
-            threading.Thread(target=self._connect_all_loaded, daemon=True).start()
-            return True
-
-        return False
+        if not offene:
+            return False
+        self._slot_aktivieren(offene[0])
+        # Verbindungen fuer alle geladenen Wallets im Hintergrund
+        threading.Thread(target=self._connect_all_loaded, daemon=True).start()
+        return True
 
     def _connect_all_loaded(self):
-        """Verbindet alle geladenen Wallets im Hintergrund."""
-        for i, slot in enumerate(self._wallet_slots):
-            if not slot["loaded"] or not slot["wm"]:
-                continue
-
-            wm = slot["wm"]
-
-            # DOI
-            try:
-                slot["doi_connected"] = bool(wm.connect_doi())
-            except Exception:
-                slot["doi_connected"] = False
-
-            # ETH
-            try:
-                if wm.eth:
-                    wm.connect_eth()
-            except Exception:
-                pass
-
-            # Salden laden (v0.9.8: gemeinsame Logik mit Status je Waehrung)
-            self._load_balances(wm, slot["balances"], slot.setdefault("bal_status", {}))
-
-        # DOI-Preis einmal holen
-        for slot in self._wallet_slots:
-            if slot.get("xt"):
-                try:
-                    t = slot["xt"].get_ticker()
-                    price = t["price"]
-                    # Preis fuer alle Slots setzen
-                    for s in self._wallet_slots:
-                        if s["loaded"]:
-                            s["price_doi"] = price
-                    break
-                except Exception:
-                    pass
-
-        # Block-Hoehen aktualisieren (v0.9.6: get_server_info gibt's nicht mehr,
-        # nutze get_tip aus v0.9.5 + History-Max als Fallback)
-        for slot in self._wallet_slots:
-            if slot["loaded"] and slot["wm"]:
-                try:
-                    if slot["wm"].doi and slot["wm"].doi.electrum:
-                        ec = slot["wm"].doi.electrum
-                        h = 0
-                        try:
-                            tip = ec.get_tip()
-                            if isinstance(tip, dict) and tip.get("height", 0) > 0:
-                                h = tip["height"]
-                        except Exception:
-                            pass
-                        if h == 0:
-                            # Fallback: max height aus History
-                            try:
-                                hist = slot["wm"].doi.get_history()
-                                if isinstance(hist, list):
-                                    h = max((tx.get("height", 0) for tx in hist
-                                             if tx.get("height", 0) > 0), default=0)
-                            except Exception:
-                                pass
-                        if h > 0:
-                            self._block_heights["doi"] = h
-                except Exception:
-                    pass
-                try:
-                    if slot["wm"].eth and hasattr(slot["wm"].eth, '_w3') and slot["wm"].eth._w3:
-                        self._block_heights["eth"] = slot["wm"].eth._w3.eth.block_number
-                except Exception:
-                    pass
-                break  # Ein Mal reicht
-
-        # Aktiven Slot aktualisieren – im Main-Thread, damit ein Tab-Wechsel
-        # waehrend des Ladens keinen veralteten Slot anzeigt (v0.9.6)
+        """Verbindet alle geladenen Wallets im Hintergrund, das angezeigte zuerst."""
         def _apply():
+            # Im Main-Thread, damit ein Tab-Wechsel waehrend des Ladens
+            # keinen veralteten Slot anzeigt (v0.9.6)
             active = self._wallet_slots[self._active_slot]
             self._balances = active["balances"].copy()
             self._bal_status = dict(active.get("bal_status", {}))
             self._doi_connected = active["doi_connected"]
             self._price_doi = active["price_doi"]
             self._refresh_dashboard()
-            self.conn_label.configure(
-                text=self._get_conn_text(), text_color=COLOR_TEXT_DIM)
+            self._zeige_verbindung()
+
+        def _verlauf():
             if self._current_page == "history":
                 self._refresh_history_async(force=True)
 
-        self._safe_after(0, _apply)
+        slots = [s for s in self._wallet_slots if s["loaded"] and s["wm"]]
+        slots.sort(key=lambda s: s is not self._wallet_slots[self._active_slot])
+        for n, slot in enumerate(slots):
+            wm = slot["wm"]
+            try:
+                slot["doi_connected"] = bool(wm.connect_doi())
+            except Exception:
+                slot["doi_connected"] = False
+            try:
+                if wm.eth:
+                    wm.connect_eth()
+            except Exception:
+                pass
+            self._safe_after(0, _apply)
 
-    def _normal_startup(self):
-        """Normaler Start mit StartupDialog fuer Slot 0."""
-        dialog = StartupDialog(self)
-        self.wait_window(dialog)
+            # Salden laden (v0.9.8: gemeinsame Logik mit Status je Waehrung)
+            self._load_balances(wm, slot["balances"], slot.setdefault("bal_status", {}))
+            if n == 0:
+                self._preis_fuer_alle()
+                self._block_hoehen_laden(wm)
+                self._safe_after(0, _verlauf)
+            self._safe_after(0, _apply)
 
-        if dialog.result is None:
-            self.destroy()
+    def _preis_fuer_alle(self):
+        """Holt den DOI-Kurs einmal und setzt ihn bei allen geoeffneten Wallets."""
+        xt = next((s["xt"] for s in self._wallet_slots if s.get("xt")), None)
+        if not xt:
             return
-
-        action, data = dialog.result
-        config = load_config()
-        tron_api_key = config.get("tron", {}).get("api_key", "")
-
         try:
-            self.wm = WalletManager(tron_api_key=tron_api_key)
-
-            if action == "create":
-                mnemonic = self.wm.create(data["password"])
-                dat_file = self._new_wallet_path(0)
-                self.wm.save(dat_file)
-                self._wallet_slots[0]["dat_file"] = dat_file
-                seed_dlg = SeedDialog(self, mnemonic)
-                self.wait_window(seed_dlg)
-
-            elif action == "restore":
-                self.wm.restore(data["mnemonic"], data["password"])
-                dat_file = self._new_wallet_path(0)
-                self.wm.save(dat_file)
-                self._wallet_slots[0]["dat_file"] = dat_file
-
-            elif action == "load":
-                self.wm.load(data["path"], data["password"])
-                self._wallet_slots[0]["dat_file"] = data["path"]
-
-        except Exception as e:
-            self._show_error(f"Wallet-Fehler: {e}")
-            self.after(100, self._startup)
+            price = xt.get_ticker()["price"]
+        except Exception:
             return
+        for s in self._wallet_slots:
+            if s["loaded"]:
+                s["price_doi"] = price
 
-        # XT.com Client
-        if XTClient:
-            xt_conf = config.get("xt_com", {})
-            self.xt = XTClient(
-                api_key=xt_conf.get("api_key", ""),
-                api_secret=xt_conf.get("api_secret", ""),
-            )
-
-        # Slot 0 als geladen markieren
-        self._wallet_slots[0]["wm"] = self.wm
-        self._wallet_slots[0]["xt"] = self.xt
-        self._wallet_slots[0]["loaded"] = True
-        self._active_slot = 0
-        self._update_tab_buttons()
-        self._save_tab_config()
-
-        # UI aktualisieren
-        self._update_addresses()
-        self._update_receive_page()
-
-        # Verbindungen im Hintergrund
-        threading.Thread(target=self._connect_and_refresh, daemon=True).start()
+    def _block_hoehen_laden(self, wm):
+        """Aktuelle Blockhoehen fuer die Zahl der Bestaetigungen."""
+        # v0.9.6: get_server_info()/_client.call existieren nicht in unserem Client.
+        # Nutze stattdessen das in v0.9.5 ergaenzte get_tip().
+        try:
+            if wm.doi and wm.doi.electrum:
+                h = 0
+                # Primaer: get_tip (blockchain.headers.subscribe)
+                try:
+                    tip = wm.doi.electrum.get_tip()
+                    if isinstance(tip, dict):
+                        h = tip.get("height", 0)
+                except Exception:
+                    pass
+                # Fallback: max height aus eigener TX-History
+                if h <= 0:
+                    hist = wm.doi.get_history()
+                    if isinstance(hist, list):
+                        h = max((tx.get("height", 0) for tx in hist), default=0)
+                if h > 0:
+                    self._block_heights["doi"] = h
+        except Exception:
+            pass
+        try:
+            if wm.eth and getattr(wm.eth, "_w3", None):
+                self._block_heights["eth"] = wm.eth._w3.eth.block_number
+        except Exception:
+            pass
 
     def _connect_and_refresh(self):
         """
@@ -3638,8 +2921,7 @@ class WalletApp(ctk.CTk):
             if slot_idx != self._active_slot:
                 return
             self._doi_connected = slot["doi_connected"]
-            self.conn_label.configure(
-                text=self._get_conn_text(), text_color=COLOR_TEXT_DIM)
+            self._zeige_verbindung()
 
         # DOI ElectrumX
         try:
@@ -3658,39 +2940,6 @@ class WalletApp(ctk.CTk):
 
         # Verbindungsstatus nach ETH-Connect aktualisieren
         self._safe_after(0, _update_conn)
-
-        # Block-Hoehen aktualisieren (DOI)
-        # v0.9.6: get_server_info()/_client.call existieren nicht in unserem Client.
-        # Nutze stattdessen das in v0.9.5 ergaenzte get_tip().
-        try:
-            if wm.doi and wm.doi.electrum:
-                ec = wm.doi.electrum
-                h = 0
-                # Primaer: get_tip (blockchain.headers.subscribe)
-                try:
-                    tip = ec.get_tip()
-                    if isinstance(tip, dict) and tip.get("height", 0) > 0:
-                        h = tip["height"]
-                except Exception:
-                    pass
-                # Fallback: max height aus eigener TX-History
-                if h == 0:
-                    try:
-                        hist = wm.doi.get_history()
-                        if isinstance(hist, list):
-                            h = max((tx.get("height", 0) for tx in hist
-                                     if tx.get("height", 0) > 0), default=0)
-                    except Exception:
-                        pass
-                if h > 0:
-                    self._block_heights["doi"] = h
-        except Exception:
-            pass
-        try:
-            if wm.eth and hasattr(wm.eth, '_w3') and wm.eth._w3:
-                self._block_heights["eth"] = wm.eth._w3.eth.block_number
-        except Exception:
-            pass
 
         # Salden in den Slot-eigenen Speicher laden
         self._load_balances(wm, slot["balances"], slot.setdefault("bal_status", {}))
@@ -3716,12 +2965,7 @@ class WalletApp(ctk.CTk):
                 self._refresh_history_async(force=True)
 
         self._safe_after(0, _apply)
-
-    def _get_conn_text(self):
-        doi = "✅" if self._doi_connected else "❌"
-        tron = "✅" if (self.wm and self.wm.tron) else "❌"
-        eth = "✅" if (self.wm and self.wm.eth and self.wm.eth.is_connected) else "❌"
-        return f"DOI {doi}  ·  Tron {tron}  ·  ETH {eth}"
+        self._block_hoehen_laden(wm)
 
     # ──────────────────────────────────────
     # Salden
@@ -3791,11 +3035,21 @@ class WalletApp(ctk.CTk):
                     _mark(chain, False, status.get(chain) == "ok")
         return status
 
+    # ── Salden ──
+
     def _refresh_balances_async(self):
         """Salden im Hintergrund aktualisieren."""
-        self.conn_label.configure(text="⏳ Lade Salden...", text_color=COLOR_WARNING)
+        if not self.wm:
+            return
+        self._refresh_btn.configure(state="disabled", text="Lädt …")
         slot_idx = self._active_slot
         threading.Thread(target=self._do_refresh, args=(slot_idx,), daemon=True).start()
+
+    def _wert_usdt(self, kuerzel, menge):
+        """Grober Wert in USDT oder None, wenn kein Kurs bekannt ist (ETH)."""
+        if kuerzel in ("DOI", "wDOI"):  # wDOI ≈ DOI-Preis
+            return menge * self._price_doi if self._price_doi > 0 else None
+        return {"USDT": menge, "TRX": menge * 0.28}.get(kuerzel)
 
     def _do_refresh(self, slot_idx=None):
         """Hintergrund-Refresh der Salden (slot-gebunden, siehe _load_balances)."""
@@ -3817,6 +3071,7 @@ class WalletApp(ctk.CTk):
                 pass
 
         def _apply():
+            self._refresh_btn.configure(state="normal", text="Aktualisieren")
             if slot_idx != self._active_slot:
                 return
             self._balances = slot["balances"].copy()
@@ -3824,8 +3079,7 @@ class WalletApp(ctk.CTk):
             self._doi_connected = slot["doi_connected"]
             self._price_doi = slot["price_doi"]
             self._refresh_dashboard()
-            self.conn_label.configure(
-                text=self._get_conn_text(), text_color=COLOR_TEXT_DIM)
+            self._zeige_verbindung()
 
         self._safe_after(0, _apply)
 
@@ -3833,57 +3087,73 @@ class WalletApp(ctk.CTk):
 
     def _refresh_dashboard(self):
         """Dashboard-Anzeige aktualisieren."""
-        cards = {
-            "doi": (self._doi_card, format_doi),
-            "trx": (self._trx_card, format_trx),
-            "usdt": (self._usdt_card, format_usdt),
-            "eth": (self._eth_card, format_eth),
-            "wdoi": (self._wdoi_card, format_wdoi),
-        }
-        problems = []
-        for chain, (card, fmt) in cards.items():
+        problems, werte, geladen = [], {}, bool(self._bal_status)
+        for kuerzel in WAEHRUNGEN:
+            chain = kuerzel.lower()
+            label, menge = self._bal_labels[chain], self._balances[chain]
             st = self._bal_status.get(chain)
-            if st == "error":
+            wert = self._wert_usdt(kuerzel, menge) if st != "error" else None
+            if st is None:
+                # Noch nicht abgefragt: keine 0 zeigen, die wie ein leeres Wallet aussieht
+                label.configure(text="…" if self.wm and not geladen else "–",
+                                text_color=COLOR_TEXT_DIM)
+                wert = None
+            elif st == "error":
                 # Noch nie erfolgreich abgerufen: keinen falschen 0-Wert zeigen
-                card.configure(text="–", text_color=COLOR_TEXT_DIM)
-                problems.append(f"{self._BAL_LABELS[chain]}: nicht abrufbar")
+                label.configure(text="–", text_color=COLOR_TEXT_DIM)
+                problems.append(f"{kuerzel}: nicht abrufbar")
             elif st == "stale":
-                card.configure(text=fmt(self._balances[chain]) + " ⚠", text_color=COLOR_WARNING)
-                problems.append(f"{self._BAL_LABELS[chain]}: letzter bekannter Stand")
+                label.configure(text=f"{zahl(menge)} {kuerzel}", text_color=COLOR_WARNING)
+                problems.append(f"{kuerzel}: letzter bekannter Stand")
             else:
-                card.configure(text=fmt(self._balances[chain]), text_color=COLOR_TEXT)
+                label.configure(text=f"{zahl(menge)} {kuerzel}", text_color=COLOR_TEXT)
+            if wert is not None:
+                werte[kuerzel] = wert
+            self._wert_labels[chain].configure(
+                text=f"≈ {zahl(wert, 2)} USDT" if wert and kuerzel != "USDT" else "")
+
         if problems:
             self._bal_warn_label.configure(
-                text="⚠ Saldo-Abruf unvollständig – " + ", ".join(problems)
-                     + ". Netzwerk prüfen und 'Aktualisieren' drücken.")
+                text="Saldo-Abruf unvollständig. " + ", ".join(problems)
+                     + ". Bitte Netzwerk prüfen und „Aktualisieren“ drücken.")
+            self._bal_warn_label.pack(fill="x", pady=(8, 0), before=self._guthaben)
         else:
-            self._bal_warn_label.configure(text="")
+            self._bal_warn_label.pack_forget()
 
-        if self._price_doi > 0:
-            doi_val = self._balances["doi"] * self._price_doi
-            wdoi_val = self._balances["wdoi"] * self._price_doi  # wDOI ≈ DOI Preis
-            total_usdt = doi_val + wdoi_val + self._balances["trx"] * 0.28 + self._balances["usdt"]
+        # Summe nur, wenn der DOI-Kurs und alle beteiligten Salden bekannt sind
+        if self._price_doi > 0 and all(k in werte for k in ("DOI", "wDOI", "TRX", "USDT")):
+            self._total_label.configure(text=f"≈ {zahl(sum(werte.values()), 2)} USDT")
             self._price_label.configure(
-                text=f"DOI: {self._price_doi:.6f} USDT  ·  "
-                     f"Portfolio: ~{total_usdt:.2f} USDT"
-            )
+                text=f"1 DOI = {zahl(self._price_doi, 6)} USDT"
+                     + (" · ohne ETH" if self._balances["eth"] > 0 else ""))
+        else:
+            laedt = self.wm and not geladen
+            self._total_label.configure(text="…" if laedt else "–")
+            self._price_label.configure(
+                text="Guthaben werden geladen" if laedt else "" if not self.wm else
+                "DOI-Kurs nicht verfügbar" if not self._price_doi > 0 else "Nicht alle Salden bekannt")
 
         # Send-Seite auch aktualisieren
-        chain = self._send_chain.get()
-        self._on_chain_select(chain)
+        if "send" in self._pages:
+            self._on_chain_select(self._send_chain.get())
 
     def _update_addresses(self):
         """Adressen-Labels aktualisieren."""
-        if not self.wm:
-            return
-        addrs = self.wm.primary_addresses
-        doi_addr = addrs.get("doi", "–")
-        tron_addr = addrs.get("tron", "–")
-        eth_addr = addrs.get("eth", "–")
+        if self.wm:
+            for chain, label in self._addr_labels.items():
+                label.configure(text=self.wm.primary_addresses.get(chain, "–"))
 
-        self._addr_doi_label.configure(text=f"DOI:   {doi_addr}")
-        self._addr_tron_label.configure(text=f"Tron:  {tron_addr}")
-        self._addr_eth_label.configure(text=f"ETH:   {eth_addr}")
+    def _rueckfrage(self, titel, inhalt, ja, nein="Abbrechen", hinweis=None):
+        """Warnfrage mit zwei Knöpfen. True nur bei ausdrücklichem Ja."""
+        dialog = Dialogfenster(self, titel, 460)
+        antwort = []
+        dialog.kopf(titel, hinweis, COLOR_WARNING)
+        text(dialog, inhalt, 13, justify="left", wraplength=404).pack(fill="x", padx=28, pady=(4, 0))
+        dialog.knopfzeile((ja, lambda: (antwort.append(True), dialog.destroy()), "gefahr"),
+                          (nein, dialog.destroy, "neben"))
+        dialog.fertig()
+        self.wait_window(dialog)
+        return bool(antwort)
 
     # ──────────────────────────────────────
     # Senden
@@ -3891,77 +3161,80 @@ class WalletApp(ctk.CTk):
 
     def _do_send(self):
         """Transaktion senden."""
+        if self._send_in_progress:
+            return  # Eingabetaste waehrend einer laufenden Sendung
+        self._send_kopieren.pack_forget()
         chain = self._send_chain.get()
         addr = self._send_addr.get().strip()
         amount_str = self._send_amount.get().strip()
 
         # Validierung
         if not addr:
-            self._send_status.configure(text="❌ Adresse eingeben!", text_color=COLOR_ERROR)
+            self._send_status.configure(text="❌ Bitte die Empfängeradresse eingeben", text_color=COLOR_ERROR)
             return
 
         if chain == "DOI":
             if not validate_doi_address(addr, bech32_hrp="dc"):
-                self._send_status.configure(text="❌ Ungültige DOI-Adresse!", text_color=COLOR_ERROR)
+                self._send_status.configure(text="❌ Das ist keine gültige DOI-Adresse", text_color=COLOR_ERROR)
                 return
         elif chain in ("ETH", "wDOI"):
             if not validate_eth_address(addr):
-                self._send_status.configure(text="❌ Ungültige Ethereum-Adresse!", text_color=COLOR_ERROR)
+                self._send_status.configure(text="❌ Das ist keine gültige Ethereum-Adresse", text_color=COLOR_ERROR)
                 return
         else:
             if not validate_tron_address(addr):
-                self._send_status.configure(text="❌ Ungültige Tron-Adresse!", text_color=COLOR_ERROR)
+                self._send_status.configure(text="❌ Das ist keine gültige Tron-Adresse", text_color=COLOR_ERROR)
                 return
 
         try:
-            amount = float(amount_str)
+            amount = zahl_lesen(amount_str)
             if amount <= 0:
                 raise ValueError
         except ValueError:
-            self._send_status.configure(text="❌ Ungültiger Betrag!", text_color=COLOR_ERROR)
+            self._send_status.configure(text="❌ Bitte einen Betrag größer als 0 eingeben", text_color=COLOR_ERROR)
             return
 
         # Saldo prüfen
         bal = self._balances.get(chain.lower(), 0)
         if amount > bal:
-            self._send_status.configure(text="❌ Unzureichender Saldo!", text_color=COLOR_ERROR)
+            self._send_status.configure(text="❌ Das Guthaben reicht nicht", text_color=COLOR_ERROR)
             return
 
         # Bestätigung
         dialog = PasswordConfirmDialog(
             self,
             title="Transaktion bestätigen",
-            message=f"Sende {amount} {chain} an folgende Adresse.\n"
-                    "Bitte vollständig vergleichen:",
+            message=f"Du sendest {zahl_genau(amount)} {chain} an diese Adresse. "
+                    "Bitte vergleiche sie vollständig, eine Sendung lässt sich nicht zurückholen.",
             detail=group_addr(addr),
         )
         pw = dialog.get_input()
         if not pw:
-            self._send_status.configure(text="Abgebrochen.", text_color=COLOR_TEXT_DIM)
+            self._send_status.configure(text="Abgebrochen, nichts gesendet", text_color=COLOR_TEXT_DIM)
             return
 
         # Passwort WIRKLICH verifizieren (scrypt, ~1s) – vorher autorisierte
         # jede beliebige nicht-leere Eingabe die Transaktion!
-        self._send_status.configure(text="⏳ Prüfe Passwort...", text_color=COLOR_WARNING)
+        self._send_status.configure(text="Passwort wird geprüft …", text_color=COLOR_WARNING)
         self.update_idletasks()
         if not self.wm or not self.wm.verify_password(pw):
-            self._send_status.configure(text="❌ Falsches Passwort!", text_color=COLOR_ERROR)
+            self._send_status.configure(text="❌ Falsches Passwort", text_color=COLOR_ERROR)
             return
 
         # Tageslimit pruefen (nur Pruefung – verbucht wird erst nach Erfolg)
         if not self._check_daily_limit(amount, chain):
-            self._send_status.configure(text="Abgebrochen (Tageslimit).", text_color=COLOR_TEXT_DIM)
+            self._send_status.configure(text="Abgebrochen, nichts gesendet", text_color=COLOR_TEXT_DIM)
             return
         eur_value = self._estimate_eur_value(amount, chain)
 
         # Undo-Timer
         if not self._show_undo_countdown(chain, addr, amount):
-            self._send_status.configure(text="Abgebrochen.", text_color=COLOR_TEXT_DIM)
+            self._send_status.configure(text="Abgebrochen, nichts gesendet", text_color=COLOR_TEXT_DIM)
             return
 
         # Senden
-        self._send_btn.configure(state="disabled", text="⏳ Sende...")
-        self._send_status.configure(text="Sende Transaktion...", text_color=COLOR_WARNING)
+        self._send_btn.configure(state="disabled", text="Wird gesendet …")
+        self._send_status.configure(text="")
 
         # Slot-Kontext einfrieren – ein Tab-Wechsel waehrend des Sendens darf
         # weder das falsche Wallet benutzen noch fremde Slots ueberschreiben.
@@ -3975,10 +3248,21 @@ class WalletApp(ctk.CTk):
                 result = wm.send(chain, addr, amount)
                 # TronGrid liefert den Schluessel als "txID"
                 tx_id = result.get("txid") or result.get("txID") or "N/A"
-                self._safe_after(0, lambda: self._send_status.configure(
-                    text=f"✅ Gesendet! TX: {shorten_addr(tx_id, 12)}",
-                    text_color=COLOR_SUCCESS,
-                ))
+
+                def _gesendet():
+                    self._send_status.configure(
+                        text=f"{OK} Gesendet: {zahl_genau(amount)} {chain}\nTransaktions-ID: "
+                             f"{shorten_addr(tx_id, 12)}", text_color=COLOR_SUCCESS)
+                    self._send_kopieren.configure(command=lambda: self._copy_to_clipboard(tx_id))
+                    self._send_kopieren.pack(anchor="w", pady=(6, 0))
+                    # Felder leeren, damit dieselbe Sendung nicht versehentlich
+                    # noch einmal hinausgeht. Schon Neues bleibt stehen.
+                    if self._send_addr.get().strip() == addr and self._send_amount.get().strip() == amount_str:
+                        self._send_addr.delete(0, "end")
+                        self._send_amount.delete(0, "end")
+                        self._pruefe_eingabe()
+
+                self._safe_after(0, _gesendet)
                 # Tageslimit erst NACH erfolgreichem Senden verbuchen –
                 # Abbrueche/Fehler duerfen das Limit nicht verbrauchen.
                 if eur_value is not None:
@@ -4010,7 +3294,7 @@ class WalletApp(ctk.CTk):
             finally:
                 self._send_in_progress = False
                 self._safe_after(0, lambda: self._send_btn.configure(
-                    state="normal", text="📤  Senden"))
+                    state="normal", text="Prüfen und senden"))
 
         threading.Thread(target=_send_thread, daemon=True).start()
 
@@ -4019,159 +3303,105 @@ class WalletApp(ctk.CTk):
     # ──────────────────────────────────────
 
     def _refresh_exchange(self):
+        self._zeige_boersenkonto()
         if not self.xt:
-            self._xt_price_label.configure(text="XT.com Client nicht verfügbar")
+            self._xt_price_label.configure(text="Börse nicht verfügbar")
             return
 
         threading.Thread(target=self._load_exchange_data, daemon=True).start()
 
     def _load_exchange_data(self):
+        """Lädt Kurs, Orderbuch und Konto (Hintergrund-Thread)."""
+        xt = self.xt
+
+        def _zeigen(funktion):
+            self._safe_after(0, funktion)
+
         try:
-            logger.debug(f"Exchange: xt={self.xt}, has_cred={getattr(self.xt, 'has_credentials', '?')}")
-            t = self.xt.get_ticker()
-            logger.debug(f"Exchange: ticker={t}")
-            t24 = self.xt.get_ticker_24h()
-            ob = self.xt.get_orderbook(limit=8)
-
-            self.after(0, lambda: self._xt_price_label.configure(
-                text=f"DOI/USDT: {t['price']:.6f}"))
-
-            stats = (f"24h: {t24['change_pct']:+.2f}%  ·  "
-                     f"H: {t24['high']:.6f}  ·  L: {t24['low']:.6f}  ·  "
-                     f"Vol: {t24['volume']:,.0f} DOI  ·  "
-                     f"Spread: {ob['spread_pct']:.2f}%")
-            self.after(0, lambda: self._xt_stats_label.configure(text=stats))
-
-            # Orderbuch formatieren
-            lines = []
-            lines.append(f"{'':>6s}  {'Preis':>10s}  {'Menge':>10s}  {'Kumuliert':>10s}")
-            lines.append("─" * 42)
-
-            # Asks: billigste unten (am Spread), kumulativ von unten nach oben
-            ask_levels = ob["asks"][:6]  # bereits aufsteigend sortiert
-            cumul = 0
-            ask_cumuls = []
-            for a in ask_levels:
-                cumul += a["quantity"]
-                ask_cumuls.append(cumul)
-            # Anzeige: teuerste oben → reversed
-            for i in range(len(ask_levels) - 1, -1, -1):
-                a = ask_levels[i]
-                lines.append(f"{'ASK':>6s}  {a['price']:>10.6f}  {a['quantity']:>10.2f}  {ask_cumuls[i]:>10.2f}")
-
-            # Spread-Linie
-            spread_line = f"  ── Spread: {ob['spread']:.6f} ({ob['spread_pct']:.2f}%) ──"
-            lines.append(spread_line)
-
-            # Bids: teuerste oben (am Spread), kumulativ von oben nach unten
-            cumul = 0
-            for b in ob["bids"][:6]:
-                cumul += b["quantity"]
-                lines.append(f"{'BID':>6s}  {b['price']:>10.6f}  {b['quantity']:>10.2f}  {cumul:>10.2f}")
-
-            ob_text = "\n".join(lines)
-            def _update_ob():
-                self._ob_text.configure(state="normal")
-                self._ob_text.delete("1.0", "end")
-                self._ob_text.insert("1.0", ob_text)
-                self._ob_text.configure(state="disabled")
-            self.after(0, _update_ob)
-
-            # Kontosaldo
-            if self.xt.has_credentials:
-                try:
-                    balances = self.xt.get_balances()
-                    logger.debug(f"Exchange: balances={balances[:3] if balances else 'EMPTY'}")
-                    bal_lines = [f"{'Währung':<10s}  {'Verfügbar':>14s}  {'Gesperrt':>14s}"]
-                    bal_lines.append("─" * 42)
-                    for b in balances:
-                        if b["available"] > 0 or b.get("frozen", 0) > 0:
-                            bal_lines.append(
-                                f"{b['currency'].upper():<10s}  "
-                                f"{b['available']:>14.6f}  "
-                                f"{b.get('frozen', 0):>14.6f}"
-                            )
-                    bal_text = "\n".join(bal_lines)
-                    def _update_bal():
-                        self._xt_balance_text.configure(state="normal")
-                        self._xt_balance_text.delete("1.0", "end")
-                        self._xt_balance_text.insert("1.0", bal_text)
-                        self._xt_balance_text.configure(state="disabled")
-                    self.after(0, _update_bal)
-                except Exception as e:
-                    # 'e' wird nach dem except-Block geloescht – Meldung fuer
-                    # den deferred Callback vorher binden (NameError-Fix).
-                    msg = str(e)
-                    def _update_bal_err(m=msg):
-                        self._xt_balance_text.configure(state="normal")
-                        self._xt_balance_text.delete("1.0", "end")
-                        self._xt_balance_text.insert("1.0", f"🔓 Kein API-Key oder Fehler: {m}")
-                        self._xt_balance_text.configure(state="disabled")
-                    self.after(0, _update_bal_err)
-
-                # Offene Orders
-                try:
-                    orders = self.xt.get_open_orders()
-                    if orders:
-                        o_lines = [f"{'ID':<10s}  {'Seite':<6s}  {'Preis':>10s}  {'Menge':>10s}"]
-                        o_lines.append("─" * 42)
-                        for o in orders:
-                            o_lines.append(
-                                f"{str(o.get('order_id',''))[:10]:<10s}  "
-                                f"{o.get('side',''):<6s}  "
-                                f"{float(o.get('price',0)):>10.6f}  "
-                                f"{float(o.get('quantity',0)):>10.2f}"
-                            )
-                        oo_text = "\n".join(o_lines)
-                    else:
-                        oo_text = "Keine offenen Orders."
-                    def _update_oo():
-                        self._open_orders_text.configure(state="normal")
-                        self._open_orders_text.delete("1.0", "end")
-                        self._open_orders_text.insert("1.0", oo_text)
-                        self._open_orders_text.configure(state="disabled")
-                    self.after(0, _update_oo)
-                except Exception:
-                    pass
-
-            else:
-                # Kein API-Key konfiguriert – KEINE Key-Fragmente loggen!
-                logger.debug("Exchange: has_credentials=False")
-                def _no_cred():
-                    self._xt_balance_text.configure(state="normal")
-                    self._xt_balance_text.delete("1.0", "end")
-                    self._xt_balance_text.insert("1.0", "🔑 Kein API-Key konfiguriert.\n→ Einstellungen → API-Schlüssel eintragen")
-                    self._xt_balance_text.configure(state="disabled")
-                self.after(0, _no_cred)
-
-            # Deposit/Withdrawal Status
-            try:
-                dw_parts = []
-                for currency in ["doi", "usdt"]:
-                    chains = (self.xt.get_currency_info(currency) or {}).get("chains", [])
-                    dep = "✅" if any(c["deposit"] for c in chains) else "❌"
-                    wd = "✅" if any(c["withdraw"] for c in chains) else "❌"
-                    dw_parts.append(f"{currency.upper()}: Deposit {dep}  Withdrawal {wd}")
-                dw_text = "  ·  ".join(dw_parts)
-                self.after(0, lambda: self._dw_status_label.configure(text=dw_text))
-            except Exception:
-                self.after(0, lambda: self._dw_status_label.configure(text="Status nicht verfügbar"))
-
+            t = xt.get_ticker()
+            t24 = xt.get_ticker_24h()
+            ob = xt.get_orderbook(limit=8)
         except Exception as e:
-            logger.debug(f"Exchange FEHLER: {e}", exc_info=True)
-            # NameError-Fix: 'e' fuer das deferred Lambda binden
+            logger.debug("Boerse nicht abrufbar: %s", e, exc_info=True)
             msg = str(e)
-            self.after(0, lambda m=msg: self._xt_price_label.configure(
-                text=f"Fehler: {m}"))
+
+            def _fehler():
+                self._xt_price_label.configure(text="Kurs nicht abrufbar")
+                self._xt_change_label.configure(text="")
+                self._xt_stats_label.configure(text=msg)
+            _zeigen(_fehler)
+            return
+
+        def _kurs():
+            plus = t24["change_pct"] >= 0
+            self._xt_price_label.configure(text=f"1 DOI = {zahl(t['price'], 6)} USDT")
+            self._xt_change_label.configure(
+                text=f"{'+' if plus else '−'}{zahl(abs(t24['change_pct']), 2)} %",
+                text_color=COLOR_SUCCESS if plus else COLOR_ERROR)
+            self._xt_stats_label.configure(
+                text=f"24 Stunden: Hoch {zahl(t24['high'], 6)} · Tief {zahl(t24['low'], 6)} · "
+                     f"Umsatz {zahl(t24['volume'], 0)} DOI")
+            textfeld_setzen(self._ob_text, self._orderbuch_zeilen(ob))
+        _zeigen(_kurs)
+
+        if xt.has_credentials:
+            try:
+                konto = [f"{b['currency'].upper():<6}{zahl(b['available'], 6):>18}"
+                         + (f"  (gesperrt {zahl(b['frozen'], 6)})" if b.get("frozen", 0) > 0 else "")
+                         for b in xt.get_balances() if b["available"] > 0 or b.get("frozen", 0) > 0]
+                konto = konto or ["Kein Guthaben bei XT.com."]
+            except Exception as e:
+                konto = [f"Nicht abrufbar: {e}"]
+            _zeigen(lambda: textfeld_setzen(self._xt_balance_text, konto))
+            try:
+                orders = [
+                    (f"{'Kauf' if o.get('side', '').upper() == 'BUY' else 'Verkauf':<8}"
+                     f"{zahl(float(o.get('quantity', 0)), 2):>12} zu {zahl(float(o.get('price', 0)), 6)}",
+                     None) for o in xt.get_open_orders()]
+                orders = orders or ["Keine offenen Orders."]
+            except Exception as e:
+                orders = [f"Nicht abrufbar: {e}"]
+            _zeigen(lambda: textfeld_setzen(self._open_orders_text, orders))
+
+        # Ein- und Auszahlung bei der Boerse
+        try:
+            teile = []
+            for currency in ("doi", "usdt"):
+                chains = (xt.get_currency_info(currency) or {}).get("chains", [])
+                ein, aus = any(c["deposit"] for c in chains), any(c["withdraw"] for c in chains)
+                teile.append(f"{currency.upper()}: Einzahlung {'offen' if ein else 'gesperrt'}, "
+                             f"Auszahlung {'offen' if aus else 'gesperrt'}")
+            dw_text = " · ".join(teile)
+        except Exception:
+            dw_text = "Status der Ein- und Auszahlungen nicht verfügbar"
+        _zeigen(lambda: self._dw_status_label.configure(text=dw_text))
+
+    @staticmethod
+    def _orderbuch_zeilen(ob):
+        """Orderbuch: Verkaufsangebote oben, Kaufgebote unten, je mit Summe ab dem Spread."""
+        def _seite(eintraege, marke):
+            summe, zeilen = 0, []
+            for e in eintraege[:6]:
+                summe += e["quantity"]
+                zeilen.append((f"{zahl(e['price'], 6, 6):>9}{zahl(e['quantity'], 0):>12}"
+                               f"{zahl(summe, 0):>12}", marke))
+            return zeilen
+
+        return ([(f"{'Preis':>9}{'Menge DOI':>12}{'Summe':>12}", "dim")]
+                + _seite(ob["asks"], "verkauf")[::-1]
+                + [(f"  Abstand {zahl(ob['spread_pct'], 2)} %", "dim")]
+                + _seite(ob["bids"], "kauf"))
 
     def _calc_vwap(self):
-        """VWAP-Berechnung."""
+        """Durchschnittspreis fuer eine Menge aus dem Orderbuch."""
         if not self.xt:
             return
         try:
-            qty = float(self._vwap_amount.get())
+            qty = zahl_lesen(self._vwap_amount.get())
+            if not qty > 0:
+                raise ValueError
         except ValueError:
-            self._vwap_result.configure(text="❌ Ungültige Menge!", text_color=COLOR_ERROR)
+            self._vwap_result.configure(text="❌ Ungültige Menge", text_color=COLOR_ERROR)
             return
 
         side = "BUY" if self._vwap_side.get() == "Kaufen" else "SELL"
@@ -4179,37 +3409,33 @@ class WalletApp(ctk.CTk):
         def _do():
             try:
                 result = self.xt.calculate_vwap(qty, side)
-                vwap = result["vwap"]
-                total = result["total_cost"]
-                filled = result["filled"]
-                text = (f"VWAP: {vwap:.6f} USDT  ·  "
-                        f"Gesamt: {total:.4f} USDT  ·  "
-                        f"Gefüllt: {filled:.2f} / {qty:.2f} DOI")
-                self.after(0, lambda: self._vwap_result.configure(
-                    text=text, text_color=COLOR_SUCCESS))
+                inhalt = (f"Durchschnittspreis {zahl(result['vwap'], 6)} USDT · "
+                          f"Gesamt {zahl(result['total_cost'], 4)} USDT")
+                farbe = COLOR_SUCCESS
+                if result["filled"] < qty:
+                    inhalt += f" · Orderbuch reicht nur für {zahl(result['filled'], 2)} DOI"
+                    farbe = COLOR_WARNING
             except Exception as e:
-                # NameError-Fix: 'e' fuer das deferred Lambda binden
-                msg = str(e)
-                self.after(0, lambda m=msg: self._vwap_result.configure(
-                    text=f"❌ {m}", text_color=COLOR_ERROR))
+                inhalt, farbe = f"❌ {e}", COLOR_ERROR
+            self._safe_after(0, lambda: self._vwap_result.configure(text=inhalt, text_color=farbe))
 
         threading.Thread(target=_do, daemon=True).start()
 
     def _place_order(self):
         """Order bei XT.com aufgeben."""
         if not self.xt or not self.xt.has_credentials:
-            self._order_status.configure(text="❌ Kein API-Key!", text_color=COLOR_ERROR)
+            self._order_status.configure(text="❌ Kein API-Schlüssel hinterlegt", text_color=COLOR_ERROR)
             return
 
-        side = self._order_side.get().lower()
-        order_type = self._order_type.get().lower()
+        side = {"Kaufen": "buy", "Verkaufen": "sell"}[self._order_side.get()]
+        order_type = {"Limit": "limit", "Markt": "market"}[self._order_type.get()]
 
         try:
-            quantity = float(self._order_quantity.get())
-            if not (math.isfinite(quantity) and quantity > 0):
+            quantity = zahl_lesen(self._order_quantity.get())
+            if not quantity > 0:
                 raise ValueError
         except ValueError:
-            self._order_status.configure(text="❌ Ungültige Menge!", text_color=COLOR_ERROR)
+            self._order_status.configure(text="❌ Bitte eine Menge größer als 0 eingeben", text_color=COLOR_ERROR)
             return
 
         # Preis ebenfalls im Main-Thread lesen und validieren – Tkinter-Widgets
@@ -4217,46 +3443,45 @@ class WalletApp(ctk.CTk):
         price = None
         if order_type == "limit":
             try:
-                price = float(self._order_price.get())
-                if not (math.isfinite(price) and price > 0):
+                price = zahl_lesen(self._order_price.get())
+                if not price > 0:
                     raise ValueError
             except ValueError:
-                self._order_status.configure(text="❌ Ungültiger Preis!", text_color=COLOR_ERROR)
+                self._order_status.configure(text="❌ Bitte einen Preis größer als 0 eingeben", text_color=COLOR_ERROR)
                 return
         elif side == "buy":
             # XT.com verlangt hier einen USDT-Betrag, das Formular kennt nur DOI
             self._order_status.configure(
-                text="❌ Market-Kauf nicht möglich, bitte LIMIT verwenden.",
+                text="❌ Kaufen geht nur mit Limit, bitte einen Preis angeben",
                 text_color=COLOR_ERROR)
             return
 
         # Echtes Geld: erst nach Bestaetigung mit dem Wallet-Passwort absenden
         if not self.wm:
-            self._order_status.configure(text="❌ Kein Wallet geladen!", text_color=COLOR_ERROR)
+            self._order_status.configure(text="❌ Kein Wallet geöffnet", text_color=COLOR_ERROR)
             return
         xt = self.xt
         if order_type == "limit":
-            terms = (f"Preis: {price:.8g} USDT je DOI\n"
-                     f"Gesamtwert: {price * quantity:,.4f} USDT")
+            terms = (f"Preis: {zahl_genau(price)} USDT je DOI\n"
+                     f"Gesamtwert: {zahl(price * quantity, 4)} USDT")
         else:
             terms = "Preis: aktueller Marktpreis (der Erlös steht vorher nicht fest)"
         pw = PasswordConfirmDialog(
             self,
             title="Order bestätigen",
-            message="Nach Eingabe des Wallet-Passworts geht diese Order\n"
+            message="Nach Eingabe des Wallet-Passworts geht diese Order "
                     f"sofort an XT.com.\n\n{terms}",
-            detail=f"{quantity:.8f}".rstrip("0").rstrip(".")
-                   + (" DOI KAUFEN" if side == "buy" else " DOI VERKAUFEN"),
+            detail=zahl_genau(quantity) + (" DOI KAUFEN" if side == "buy" else " DOI VERKAUFEN"),
         ).get_input()
         if not pw:
-            self._order_status.configure(text="Abgebrochen.", text_color=COLOR_TEXT_DIM)
+            self._order_status.configure(text="Abgebrochen, nichts gesendet", text_color=COLOR_TEXT_DIM)
             return
-        self._order_status.configure(text="⏳ Prüfe Passwort...", text_color=COLOR_WARNING)
+        self._order_status.configure(text="Passwort wird geprüft …", text_color=COLOR_WARNING)
         self.update_idletasks()
         if not self.wm.verify_password(pw):
-            self._order_status.configure(text="❌ Falsches Passwort!", text_color=COLOR_ERROR)
+            self._order_status.configure(text="❌ Falsches Passwort", text_color=COLOR_ERROR)
             return
-        self._order_status.configure(text="Sende Order...", text_color=COLOR_WARNING)
+        self._order_status.configure(text="Order wird gesendet …", text_color=COLOR_WARNING)
 
         def _do():
             try:
@@ -4266,7 +3491,7 @@ class WalletApp(ctk.CTk):
                     result = xt.place_market_order(side, quantity)
                 order_id = result.get("order_id") or "N/A"
                 self.after(0, lambda: self._order_status.configure(
-                    text=f"✅ Order #{order_id}", text_color=COLOR_SUCCESS))
+                    text=f"{OK} Order #{order_id} aufgegeben", text_color=COLOR_SUCCESS))
             except Exception as e:
                 err = str(e)
                 if "SYMBOL_005" in err:
@@ -4280,12 +3505,16 @@ class WalletApp(ctk.CTk):
         """Alle offenen Orders stornieren."""
         if not self.xt or not self.xt.has_credentials:
             return
+        if not self._rueckfrage("Alle Orders stornieren?",
+                                "Alle offenen DOI/USDT-Orders bei XT.com werden zurückgezogen.",
+                                "Alle stornieren"):
+            return
 
         def _do():
             try:
                 result = self.xt.cancel_all_orders()
                 self.after(0, lambda: self._order_status.configure(
-                    text="✅ Alle Orders storniert", text_color=COLOR_SUCCESS))
+                    text=f"{OK} Alle Orders storniert", text_color=COLOR_SUCCESS))
                 self._load_exchange_data()
             except Exception as e:
                 err = str(e)
@@ -4310,7 +3539,7 @@ class WalletApp(ctk.CTk):
         loaded = [(i, s["name"]) for i, s in enumerate(self._wallet_slots)
                   if s["loaded"] and s["wm"]]
         if not loaded:
-            self._show_error("Kein Wallet geladen – nichts zu exportieren.")
+            self._show_error("Es ist kein Wallet geöffnet.")
             return
         if getattr(self, "_export_running", False):
             self._show_error("Ein Export läuft bereits.")
@@ -4331,22 +3560,17 @@ class WalletApp(ctk.CTk):
         XLSX: eine Arbeitsmappe, ein Blatt je Wallet und Waehrung (+ "Gesamt")
         """
         self._export_running = True
-        progress = ctk.CTkToplevel(self)
-        progress.title("Export läuft")
-        progress.geometry("460x150")
-        progress.configure(fg_color=COLOR_BG)
-        progress.transient(self)
+        progress = Dialogfenster(self, "Export", 460)
+        progress.abbrechen = lambda: None  # laeuft im Hintergrund weiter
         progress.protocol("WM_DELETE_WINDOW", lambda: None)
-        ctk.CTkLabel(progress, text="⬇  Transaktionen werden exportiert",
-                     font=ctk.CTkFont(size=15, weight="bold"),
-                     text_color=COLOR_ACCENT).pack(pady=(18, 6))
-        status_lbl = ctk.CTkLabel(progress, text="Starte...",
-                                  font=ctk.CTkFont(size=12), text_color=COLOR_TEXT_DIM,
-                                  wraplength=420)
-        status_lbl.pack(pady=(0, 10))
+        progress.kopf("Transaktionen werden exportiert")
+        status_lbl = text(progress, "Einen Moment …", 13, farbe=COLOR_TEXT_DIM, justify="left",
+                          wraplength=404)
+        status_lbl.pack(fill="x", padx=28, pady=(0, 24))
+        progress.fertig(hoehe=150)
 
-        def _status(text):
-            self._safe_after(0, lambda: status_lbl.configure(text=text))
+        def _status(meldung):
+            self._safe_after(0, lambda: status_lbl.configure(text=meldung))
 
         def _worker():
             written = []
@@ -4360,7 +3584,7 @@ class WalletApp(ctk.CTk):
                     name = slot["name"]
                     if not wm:
                         continue
-                    _status(f"{name}: lade Transaktionen...")
+                    _status(f"{name}: Transaktionen werden geladen …")
                     if opts["full"] or not slot.get("hist_data"):
                         data = self._fetch_history_data(
                             wm, full=opts["full"],
@@ -4434,22 +3658,14 @@ class WalletApp(ctk.CTk):
 
     def _show_info_popup(self, title: str, msg: str):
         """Einfaches Hinweisfenster (mehrzeilig, markierbarer Text)."""
-        dialog = ctk.CTkToplevel(self)
-        dialog.title(title)
-        dialog.geometry("560x360")
-        dialog.configure(fg_color=COLOR_BG)
-        dialog.transient(self)
-        dialog.grab_set()
-        ctk.CTkLabel(dialog, text=title, font=ctk.CTkFont(size=16, weight="bold"),
-                     text_color=COLOR_ACCENT).pack(pady=(16, 6))
-        box = ctk.CTkTextbox(dialog, font=ctk.CTkFont(size=12), fg_color=COLOR_CARD,
-                             text_color=COLOR_TEXT, corner_radius=RADIUS_CARD)
-        box.pack(fill="both", expand=True, padx=16, pady=4)
-        box.insert("1.0", msg)
-        box.configure(state="disabled")
-        ctk.CTkButton(dialog, text="OK", height=34, fg_color=COLOR_ACCENT,
-                      hover_color=COLOR_ACCENT_HOVER, command=dialog.destroy
-                      ).pack(pady=(6, 14), padx=16, fill="x")
+        dialog = Dialogfenster(self, title, 560)
+        dialog.kopf(title)
+        box = textfeld(dialog, 220)
+        box.configure(wrap="word", font=schrift(13))
+        box.pack(fill="both", expand=True, padx=28)
+        textfeld_setzen(box, msg)
+        dialog.knopfzeile(("Schließen", dialog.destroy, "haupt"))
+        dialog.fertig()
 
     def _show_info_dialog(self):
         """
@@ -4461,33 +3677,10 @@ class WalletApp(ctk.CTk):
         import platform as _platform
         import sys as _sys
 
-        dialog = ctk.CTkToplevel(self)
-        dialog.title(f"Info – {APP_NAME}")
-        dialog.geometry("560x520")
-        dialog.configure(fg_color=COLOR_BG)
-        dialog.transient(self)
-        dialog.grab_set()
-
-        # Header
-        ctk.CTkLabel(
-            dialog, text=f"ℹ️  {APP_NAME}  v{APP_VERSION}",
-            font=ctk.CTkFont(size=18, weight="bold"),
-            text_color=COLOR_ACCENT,
-        ).pack(pady=(15, 4))
-        ctk.CTkLabel(
-            dialog, text=COPYRIGHT + "  ·  " + LICENSE_INFO,
-            font=ctk.CTkFont(size=11),
-            text_color=COLOR_TEXT_DIM,
-        ).pack(pady=(0, 10))
-
-        # Inhalt
-        text = ctk.CTkTextbox(
-            dialog, height=380,
-            font=ctk.CTkFont(family="Consolas", size=11),
-            fg_color=COLOR_CARD, text_color=COLOR_TEXT,
-            corner_radius=RADIUS_CARD,
-        )
-        text.pack(fill="both", expand=True, padx=15, pady=5)
+        dialog = Dialogfenster(self, f"Info – {APP_NAME}", 660)
+        dialog.kopf(f"{APP_NAME} {APP_VERSION}", f"{COPYRIGHT} · {LICENSE_INFO}")
+        box = textfeld(dialog, 340)
+        box.pack(fill="both", expand=True, padx=28)
 
         lines: list[str] = []
         lines.append("─── System ──────────────────────────────────────")
@@ -4559,17 +3752,9 @@ class WalletApp(ctk.CTk):
         lines.append("─── Quellen ─────────────────────────────────────")
         lines.append(f"GitHub: {GITHUB_URL}")
 
-        text.insert("1.0", "\n".join(lines))
-        text.configure(state="disabled")
-
-        # Close-Button
-        ctk.CTkButton(
-            dialog, text="Schliessen",
-            font=ctk.CTkFont(size=13),
-            fg_color=COLOR_ACCENT, hover_color=COLOR_ACCENT_HOVER,
-            corner_radius=RADIUS_BUTTON,
-            command=dialog.destroy,
-        ).pack(pady=(8, 14), padx=15, fill="x")
+        textfeld_setzen(box, "\n".join(lines))
+        dialog.knopfzeile(("Schließen", dialog.destroy, "haupt"))
+        dialog.fertig()
 
     def _show_debug_info(self):
         """
@@ -4578,40 +3763,15 @@ class WalletApp(ctk.CTk):
         Die Datensammlung macht dutzende Netzwerk-Calls und laeuft deshalb in
         einem Worker-Thread; der Dialog zeigt solange "⏳ Sammle Diagnose...".
         """
-        dialog = ctk.CTkToplevel(self)
-        dialog.title("Wallet-Diagnose")
-        dialog.geometry("550x520")
-        dialog.configure(fg_color=COLOR_BG)
-        dialog.transient(self)
-        dialog.grab_set()
-
-        ctk.CTkLabel(
-            dialog, text="🔍 Wallet-Diagnose",
-            font=ctk.CTkFont(size=18, weight="bold"),
-            text_color=COLOR_ACCENT,
-        ).pack(pady=(15, 10))
-
-        # Diagnose-Text
-        text = ctk.CTkTextbox(
-            dialog, height=400, font=ctk.CTkFont(family="Consolas", size=11),
-            fg_color=COLOR_CARD, text_color=COLOR_TEXT,
-        )
-        text.pack(fill="both", expand=True, padx=15, pady=5)
-        text.insert("1.0", "⏳ Sammle Diagnose...")
-        text.configure(state="disabled")
-
-        btn_row = ctk.CTkFrame(dialog, fg_color="transparent")
-        btn_row.pack(fill="x", padx=15, pady=10)
-        ctk.CTkButton(
-            btn_row, text="Schliessen", height=35,
-            fg_color=COLOR_ACCENT, command=dialog.destroy,
-        ).pack(side="left", expand=True, fill="x", padx=(0, 6))
-        deep_btn = ctk.CTkButton(
-            btn_row, text="🔎 Tiefensuche (Gap 300)", height=35,
-            fg_color=COLOR_CARD, hover_color="#2a3a5c",
-            border_width=1, border_color=COLOR_ACCENT,
-        )
-        deep_btn.pack(side="left", expand=True, fill="x", padx=(6, 0))
+        dialog = Dialogfenster(self, "Wallet-Diagnose", 660)
+        dialog.kopf("Wallet-Diagnose", "Technische Einzelheiten zum geöffneten Wallet. Fehlt "
+                                       "Guthaben, durchsucht die Tiefensuche 300 weitere Adressen.")
+        box = textfeld(dialog, 340)
+        box.pack(fill="both", expand=True, padx=28)
+        textfeld_setzen(box, "Diagnose läuft …")
+        deep_btn, _ = dialog.knopfzeile(("Tiefensuche starten", None, "neben"),
+                                        ("Schließen", dialog.destroy, "haupt"))
+        dialog.fertig()
 
         # Kontext fuer den Worker einfrieren
         wm = self.wm
@@ -4625,7 +3785,7 @@ class WalletApp(ctk.CTk):
             if not wm or not wm.doi or not wm.doi.electrum:
                 self._show_error("Tiefensuche: DOI-Wallet nicht verbunden.")
                 return
-            deep_btn.configure(state="disabled", text="⏳ Tiefensuche laeuft (kann 1 bis 2 Minuten dauern)...")
+            deep_btn.configure(state="disabled", text="Läuft, 1 bis 2 Minuten …")
 
             def _run():
                 try:
@@ -4639,10 +3799,11 @@ class WalletApp(ctk.CTk):
 
                 def _done():
                     try:
-                        deep_btn.configure(state="normal", text="🔎 Tiefensuche (Gap 300)")
-                        text.configure(state="normal")
-                        text.insert("end", "\n\n" + msg)
-                        text.configure(state="disabled")
+                        deep_btn.configure(state="normal", text="Tiefensuche starten")
+                        box.configure(state="normal")
+                        box.insert("end", "\n\n" + msg)
+                        box.see("end")
+                        box.configure(state="disabled")
                     except Exception:
                         pass
                     if slot_idx == self._active_slot:
@@ -4662,10 +3823,7 @@ class WalletApp(ctk.CTk):
 
             def _fill():
                 try:
-                    text.configure(state="normal")
-                    text.delete("1.0", "end")
-                    text.insert("1.0", "\n".join(lines))
-                    text.configure(state="disabled")
+                    textfeld_setzen(box, "\n".join(lines))
                 except Exception:
                     pass  # Dialog wurde inzwischen geschlossen
 
@@ -4784,86 +3942,57 @@ class WalletApp(ctk.CTk):
         # Prüfe ob Mnemonic verfügbar
         mnemonic = getattr(self.wm, '_mnemonic', None)
         if not mnemonic:
-            self._show_error("Seed-Phrase nicht verfügbar.\nBitte Wallet neu laden.")
+            self._show_error("Seed-Wörter nicht verfügbar. Bitte das Wallet neu öffnen.")
             return
 
-        # Passwort-Dialog
-        dialog = ctk.CTkToplevel(self)
-        dialog.title("Seed-Phrase anzeigen")
-        dialog.geometry("420x220")
-        dialog.resizable(False, False)
-        dialog.configure(fg_color=COLOR_BG)
-        dialog.transient(self)
-        dialog.grab_set()
+        wm = self.wm
+        dialog = Hintergrunddialog(self, "Seed-Wörter anzeigen", 440)
+        dialog.kopf("Seed-Wörter anzeigen", "Bitte bestätige mit deinem Wallet-Passwort. Achte darauf, "
+                                            "dass niemand auf den Bildschirm schaut.")
+        pw_entry = feld(dialog, "Passwort", show="●")
+        pw_entry.pack(fill="x", padx=28, pady=(4, 0))
+        error_label = text(dialog, "", 13, farbe=COLOR_ERROR)
+        error_label.pack(fill="x", padx=28)
 
-        ctk.CTkLabel(
-            dialog, text="🔐  Passwort bestätigen",
-            font=ctk.CTkFont(size=16, weight="bold"),
-            text_color=COLOR_WARNING,
-        ).pack(pady=(20, 5))
+        def _pruefen(password):
+            # Passwort kryptographisch verifizieren (scrypt), kein Vergleich im Klartext
+            if not wm.verify_password(password):
+                raise ValueError("Falsches Passwort")
 
-        ctk.CTkLabel(
-            dialog, text="Geben Sie Ihr Wallet-Passwort ein,\num die Seed-Phrase anzuzeigen:",
-            font=ctk.CTkFont(size=12),
-            text_color=COLOR_TEXT_DIM,
-        ).pack(pady=(0, 10))
-
-        pw_entry = ctk.CTkEntry(
-            dialog, width=300, height=38,
-            font=ctk.CTkFont(size=14), show="●",
-            placeholder_text="Passwort eingeben...",
-        )
-        pw_entry.pack(pady=(0, 5))
-
-        error_label = ctk.CTkLabel(
-            dialog, text="", font=ctk.CTkFont(size=11),
-            text_color=COLOR_ERROR,
-        )
-        error_label.pack()
+        def _zeigen(_):
+            dialog.destroy()
+            SeedDialog(self, mnemonic)
 
         def confirm(event=None):
             password = pw_entry.get()
             if not password:
-                error_label.configure(text="Bitte Passwort eingeben!")
+                error_label.configure(text="Bitte das Passwort eingeben.")
                 return
-
-            # Passwort kryptographisch verifizieren (scrypt, ~1s) –
-            # kein unsicherer String-Vergleich mit gespeichertem Klartext mehr.
-            error_label.configure(text="⏳ Prüfe Passwort...")
-            dialog.update_idletasks()
-            if self.wm.verify_password(password):
-                dialog.destroy()
-                SeedDialog(self, mnemonic)
-            else:
-                error_label.configure(text="❌ Falsches Passwort!")
-                pw_entry.delete(0, "end")
+            dialog.ausfuehren(lambda: _pruefen(password), anzeigen, "Einen Moment …",
+                              error_label, _zeigen)
 
         pw_entry.bind("<Return>", confirm)
-
-        ctk.CTkButton(
-            dialog, text="🔓  Anzeigen", height=36,
-            font=ctk.CTkFont(size=13),
-            fg_color="#6B2737", hover_color="#8B3747",
-            command=confirm,
-        ).pack(pady=(5, 15))
-
-        dialog.after(100, pw_entry.focus_set)
+        _, anzeigen = dialog.knopfzeile(("Abbrechen", dialog.destroy, "neben"),
+                                        ("Anzeigen", confirm, "haupt"))
+        dialog.fertig(pw_entry)
 
 
     def _save_safety_ui(self):
         """Speichert Sicherheitseinstellungen aus der UI."""
+        limit_str = self._limit_entry.get().strip()
         try:
-            limit_str = self._limit_entry.get().strip()
-            self._daily_limit_eur = float(limit_str) if limit_str else 0
+            limit = zahl_lesen(limit_str) if limit_str else 0
         except ValueError:
-            self._daily_limit_eur = 0
-
-        try:
-            self._undo_seconds = int(self._undo_var.get())
-        except ValueError:
-            self._undo_seconds = 0
-
-        self._save_safety_settings()
+            # Ein Tippfehler darf das Limit nicht unbemerkt abschalten
+            self._safety_status.configure(text="Tageslimit ist keine Zahl, nichts gespeichert",
+                                          text_color=COLOR_ERROR)
+            return
+        self._daily_limit_eur = limit
+        self._undo_seconds = int(self._undo_var.get() or 0)
+        if self._save_safety_settings():
+            self._safety_status.configure(text=f"{OK} Gespeichert", text_color=COLOR_SUCCESS)
+        else:
+            self._safety_status.configure(text="Speichern fehlgeschlagen", text_color=COLOR_ERROR)
 
     def _estimate_eur_value(self, amount, chain):
         """
@@ -4896,144 +4025,59 @@ class WalletApp(ctk.CTk):
 
         eur_value = self._estimate_eur_value(amount, chain)
         today_total = self._get_today_sent_eur()
+        stand = (f"Tageslimit: {zahl(self._daily_limit_eur, 2)} EUR\n"
+                 f"Heute gesendet: {zahl(today_total, 2)} EUR\n")
         if eur_value is None:
-            heading = "⚠️ Tageslimit nicht prüfbar!"
-            details = (f"Der DOI-Kurs ist nicht geladen, der Wert in EUR ist unbekannt.\n"
-                       f"Tageslimit: {self._daily_limit_eur:.2f} EUR\n"
-                       f"Heute gesendet: {today_total:.2f} EUR\n"
-                       f"Dieser Transfer: {amount} {chain}, wird nicht angerechnet")
-        else:
-            new_total = today_total + eur_value
-            heading = "⚠️ Tageslimit ueberschritten!"
-            details = (f"Tageslimit: {self._daily_limit_eur:.2f} EUR\n"
-                       f"Heute gesendet: {today_total:.2f} EUR\n"
-                       f"Dieser Transfer: ~{eur_value:.2f} EUR\n"
-                       f"Neuer Tagesstand: ~{new_total:.2f} EUR")
-
-        if eur_value is None or new_total > self._daily_limit_eur:
-            # Warndialog
-            dialog = ctk.CTkToplevel(self)
-            dialog.title("Tageslimit")
-            dialog.geometry("420x250")
-            dialog.configure(fg_color=COLOR_BG)
-            dialog.transient(self)
-            dialog.grab_set()
-            dialog._result = False
-
-            ctk.CTkLabel(
-                dialog, text=heading,
-                font=ctk.CTkFont(size=18, weight="bold"),
-                text_color=COLOR_WARNING,
-            ).pack(pady=(20, 10))
-
-            ctk.CTkLabel(
-                dialog,
-                text=details,
-                font=ctk.CTkFont(size=12),
-                text_color=COLOR_TEXT,
-                justify="left",
-                wraplength=370,
-            ).pack(padx=20, pady=5)
-
-            btn_frame = ctk.CTkFrame(dialog, fg_color="transparent")
-            btn_frame.pack(fill="x", padx=30, pady=15)
-
-            def confirm():
-                dialog._result = True
-                dialog.destroy()
-
-            ctk.CTkButton(
-                btn_frame, text="Trotzdem senden",
-                height=35, fg_color="#8B3747", hover_color="#AB4757",
-                command=confirm,
-            ).pack(side="left", expand=True, fill="x", padx=(0, 5))
-
-            ctk.CTkButton(
-                btn_frame, text="Abbrechen",
-                height=35, fg_color=COLOR_CARD, hover_color="#2a3a5c",
-                border_width=1, border_color=COLOR_ACCENT,
-                command=dialog.destroy,
-            ).pack(side="right", expand=True, fill="x", padx=(5, 0))
-
-            self.wait_window(dialog)
-
-            # Kein _add_daily_send hier – Verbuchung erst nach Sende-Erfolg
-            return bool(dialog._result)
+            heading = "Tageslimit nicht prüfbar"
+            details = ("Der DOI-Kurs ist nicht geladen, der Wert in EUR ist unbekannt.\n" + stand
+                       + f"Diese Sendung: {zahl_genau(amount)} {chain}, wird nicht angerechnet")
+        elif today_total + eur_value > self._daily_limit_eur:
+            heading = "Tageslimit überschritten"
+            details = (stand + f"Diese Sendung: etwa {zahl(eur_value, 2)} EUR\n"
+                       f"Danach: etwa {zahl(today_total + eur_value, 2)} EUR")
         else:
             return True
+        # Kein _add_daily_send hier – Verbuchung erst nach Sende-Erfolg
+        return self._rueckfrage(heading, details, "Trotzdem senden")
 
     def _show_undo_countdown(self, chain, addr, amount):
         """Zeigt Countdown-Dialog. Gibt True zurueck wenn TX ausgefuehrt werden soll."""
         if self._undo_seconds <= 0:
             return True
 
-        dialog = ctk.CTkToplevel(self)
-        dialog.title("Transaktion wird vorbereitet...")
-        dialog.geometry("480x330")
-        dialog.configure(fg_color=COLOR_BG)
-        dialog.transient(self)
-        dialog.grab_set()
-        dialog._cancelled = False
+        dialog = Dialogfenster(self, "Bedenkzeit", 500)
         dialog._finished = False
+        dialog.kopf("Wird gleich gesendet")
+        countdown_label = ctk.CTkLabel(dialog, text=str(self._undo_seconds), font=schrift(54, True),
+                                       text_color=COLOR_ACCENT_TEXT)
+        countdown_label.pack(pady=(0, 4))
+        ctk.CTkLabel(dialog, text=f"{zahl_genau(amount)} {chain} an", font=schrift(15, True),
+                     text_color=COLOR_TEXT).pack()
+        ctk.CTkLabel(dialog, text=group_addr(addr), font=(MONO, 14), text_color=COLOR_TEXT,
+                     wraplength=430).pack(padx=28, pady=(4, 6))
+        knopf(dialog, "Abbrechen, nicht senden", dialog.destroy, "gefahr", hoehe=50,
+              font=schrift(16, True)).pack(fill="x", padx=28, pady=(10, 24))
+        dialog.fertig()
 
-        ctk.CTkLabel(
-            dialog, text="⏱ Transaktion wird gesendet in...",
-            font=ctk.CTkFont(size=16, weight="bold"),
-            text_color=COLOR_WARNING,
-        ).pack(pady=(25, 10))
-
-        countdown_label = ctk.CTkLabel(
-            dialog, text=str(self._undo_seconds),
-            font=ctk.CTkFont(size=52, weight="bold"),
-            text_color=COLOR_ACCENT,
-        )
-        countdown_label.pack(pady=10)
-
-        ctk.CTkLabel(
-            dialog,
-            text=f"{amount} {chain} an\n{group_addr(addr)}",
-            font=ctk.CTkFont(family="Consolas", size=13),
-            text_color=COLOR_TEXT,
-            wraplength=430,
-        ).pack(pady=5)
-
-        def cancel():
-            dialog._cancelled = True
-            dialog.destroy()
-
-        cancel_btn = ctk.CTkButton(
-            dialog, text="❌  ABBRECHEN",
-            height=50, width=300,
-            font=ctk.CTkFont(size=18, weight="bold"),
-            fg_color=COLOR_ERROR, hover_color="#ff6b7a",
-            command=cancel,
-        )
-        cancel_btn.pack(pady=15)
-
-        # Countdown
+        # Countdown: nur der Ablauf sendet, jedes Schliessen bricht ab
         remaining = [self._undo_seconds]
 
         def tick():
-            if dialog._cancelled:
+            if not dialog.winfo_exists():
                 return
             remaining[0] -= 1
             if remaining[0] <= 0:
                 dialog._finished = True
                 dialog.destroy()
                 return
-            try:
-                countdown_label.configure(text=str(remaining[0]))
-                # Farbe aendern wenn wenig Zeit
-                if remaining[0] <= 5:
-                    countdown_label.configure(text_color=COLOR_ERROR)
-                dialog.after(1000, tick)
-            except Exception:
-                pass  # Dialog wurde geschlossen
+            countdown_label.configure(
+                text=str(remaining[0]),
+                text_color=COLOR_WARNING if remaining[0] <= 5 else COLOR_ACCENT_TEXT)
+            dialog.after(1000, tick)
 
         dialog.after(1000, tick)
         self.wait_window(dialog)
-
-        return dialog._finished and not dialog._cancelled
+        return dialog._finished
 
     def _save_wallet(self):
         if not self.wm:
@@ -5044,7 +4088,7 @@ class WalletApp(ctk.CTk):
             self.wm.save(path)
             slot["dat_file"] = path
             self._wallet_info_label.configure(
-                text=f"✅ Gespeichert: {path}",
+                text=f"{OK} Gespeichert: {path}",
                 text_color=COLOR_SUCCESS,
             )
         except Exception as e:
@@ -5092,142 +4136,82 @@ class WalletApp(ctk.CTk):
         self.destroy()
 
     def _show_error(self, msg):
-        dialog = ctk.CTkToplevel(self)
-        dialog.title("Fehler")
-        dialog.geometry("400x180")
-        dialog.configure(fg_color=COLOR_BG)
-        dialog.transient(self)
-        dialog.grab_set()
-
-        ctk.CTkLabel(
-            dialog, text="❌ Fehler",
-            font=ctk.CTkFont(size=18, weight="bold"),
-            text_color=COLOR_ERROR,
-        ).pack(pady=(20, 10))
-
-        ctk.CTkLabel(
-            dialog, text=msg,
-            font=ctk.CTkFont(size=13),
-            text_color=COLOR_TEXT,
-            wraplength=350,
-        ).pack(padx=20)
-
-        ctk.CTkButton(
-            dialog, text="OK", height=35,
-            fg_color=COLOR_ACCENT,
-            command=dialog.destroy,
-        ).pack(pady=15)
+        dialog = Dialogfenster(self, "Fehler", 440)
+        dialog.kopf("Das hat nicht geklappt", farbe=COLOR_ERROR)
+        text(dialog, msg, 13, justify="left", wraplength=384).pack(fill="x", padx=28)
+        dialog.knopfzeile(("Schließen", dialog.destroy, "haupt"))
+        dialog.fertig()
 
 
 # ──────────────────────────────────────────────
 # Export-Dialog (v0.9.8)
 # ──────────────────────────────────────────────
 
-class ExportDialog(ctk.CTkToplevel):
+class ExportDialog(Dialogfenster):
     """
     Auswahl fuer den Transaktions-Export: Wallets, Waehrungen, Format,
     Umfang. Ergebnis in self.result (dict) oder None bei Abbruch.
     """
 
     def __init__(self, parent, loaded_slots, active_slot):
-        super().__init__(parent)
-        self.title("Transaktionen exportieren")
-        self.geometry("520x560")
-        self.configure(fg_color=COLOR_BG)
-        self.transient(parent)
-        self.grab_set()
+        super().__init__(parent, "Transaktionen exportieren", 540)
         self.result = None
-        self._loaded = loaded_slots
+        self.kopf("Transaktionen exportieren",
+                  "Je Wallet und Währung entsteht eine CSV-Datei oder ein Excel-Blatt.")
 
-        ctk.CTkLabel(self, text="⬇  Transaktionen exportieren",
-                     font=ctk.CTkFont(size=18, weight="bold"),
-                     text_color=COLOR_ACCENT).pack(pady=(18, 4))
-        ctk.CTkLabel(self, text="Je Wallet und Währung eine CSV-Datei bzw. ein Excel-Blatt.",
-                     font=ctk.CTkFont(size=12), text_color=COLOR_TEXT_DIM).pack(pady=(0, 10))
+        def _haken(eltern, beschriftung, var, **kw):
+            return ctk.CTkCheckBox(eltern, text=beschriftung, variable=var, font=schrift(13),
+                                   text_color=COLOR_TEXT, checkbox_width=20, checkbox_height=20,
+                                   border_width=2, border_color=COLOR_TEXT_DIM,
+                                   fg_color=COLOR_ACCENT, hover_color=COLOR_ACCENT_HOVER, **kw)
 
-        body = ctk.CTkScrollableFrame(self, fg_color="transparent")
-        body.pack(fill="both", expand=True, padx=16)
+        def _abschnitt(titel):
+            text(self, titel, 13, True).pack(fill="x", padx=28, pady=(8, 2))
+            f = ctk.CTkFrame(self, fg_color="transparent")
+            f.pack(fill="x", padx=28)
+            return f
 
-        # Wallets
-        ctk.CTkLabel(body, text="Wallets", font=ctk.CTkFont(size=13, weight="bold"),
-                     text_color=COLOR_TEXT, anchor="w").pack(fill="x", pady=(4, 2))
+        f = _abschnitt("Wallets")
         self._wallet_vars = {}
-        for idx, name in loaded_slots:
+        for n, (idx, name) in enumerate(loaded_slots):
             var = ctk.BooleanVar(value=(idx == active_slot))
             self._wallet_vars[idx] = var
-            ctk.CTkCheckBox(body, text=name, variable=var, font=ctk.CTkFont(size=12),
-                            fg_color=COLOR_ACCENT, hover_color=COLOR_ACCENT_HOVER
-                            ).pack(anchor="w", padx=8, pady=1)
-        row = ctk.CTkFrame(body, fg_color="transparent")
-        row.pack(fill="x", pady=(2, 6))
-        ctk.CTkButton(row, text="Alle", width=70, height=26, fg_color=COLOR_CARD,
-                      hover_color="#2a3a5c", command=lambda: self._set_all(self._wallet_vars, True)
-                      ).pack(side="left", padx=(8, 4))
-        ctk.CTkButton(row, text="Keine", width=70, height=26, fg_color=COLOR_CARD,
-                      hover_color="#2a3a5c", command=lambda: self._set_all(self._wallet_vars, False)
-                      ).pack(side="left")
+            _haken(f, name, var).grid(row=n // 3, column=n % 3, sticky="w", padx=(0, 18), pady=3)
+        if len(loaded_slots) > 1:
+            knopf(f, "Alle auswählen", lambda: self._set_all(self._wallet_vars, True), "still",
+                  hoehe=28, width=110).grid(row=9, column=0, sticky="w", pady=(2, 0))
 
-        # Waehrungen
-        ctk.CTkLabel(body, text="Währungen", font=ctk.CTkFont(size=13, weight="bold"),
-                     text_color=COLOR_TEXT, anchor="w").pack(fill="x", pady=(6, 2))
+        f = _abschnitt("Währungen")
         self._symbol_vars = {}
-        sym_row = ctk.CTkFrame(body, fg_color="transparent")
-        sym_row.pack(fill="x")
         for sym in tx_export.SYMBOLS:
             var = ctk.BooleanVar(value=True)
             self._symbol_vars[sym] = var
-            ctk.CTkCheckBox(sym_row, text=sym, variable=var, width=80,
-                            font=ctk.CTkFont(size=12), fg_color=COLOR_ACCENT,
-                            hover_color=COLOR_ACCENT_HOVER).pack(side="left", padx=(8, 2))
+            _haken(f, sym, var, width=84).pack(side="left", padx=(0, 8), pady=3)
 
-        # Format
-        ctk.CTkLabel(body, text="Format", font=ctk.CTkFont(size=13, weight="bold"),
-                     text_color=COLOR_TEXT, anchor="w").pack(fill="x", pady=(10, 2))
-        formats = ["CSV (Excel-kompatibel)"]
-        if tx_export.HAS_OPENPYXL:
-            formats.append("Excel (.xlsx)")
-        self._format = ctk.CTkSegmentedButton(body, values=formats,
-                                              selected_color=COLOR_ACCENT,
-                                              selected_hover_color=COLOR_ACCENT_HOVER)
-        self._format.set(formats[-1] if tx_export.HAS_OPENPYXL else formats[0])
-        self._format.pack(fill="x", padx=8)
-        if not tx_export.HAS_OPENPYXL:
-            ctk.CTkLabel(body, text="Excel-Export nicht verfügbar (openpyxl fehlt).",
-                         font=ctk.CTkFont(size=11), text_color=COLOR_TEXT_DIM).pack(anchor="w", padx=8)
+        f = _abschnitt("Format")
+        formats = (["Excel (.xlsx)"] if tx_export.HAS_OPENPYXL else []) + ["CSV"]
+        self._format = umschalter(f, formats)
+        self._format.pack(fill="x", pady=3)
 
-        # Umfang
-        ctk.CTkLabel(body, text="Umfang", font=ctk.CTkFont(size=13, weight="bold"),
-                     text_color=COLOR_TEXT, anchor="w").pack(fill="x", pady=(10, 2))
+        f = _abschnitt("Umfang")
         self._full_var = ctk.BooleanVar(value=True)
-        ctk.CTkCheckBox(body, text="Alle Transaktionen vollständig neu laden (empfohlen, dauert länger)",
-                        variable=self._full_var, font=ctk.CTkFont(size=12),
-                        fg_color=COLOR_ACCENT, hover_color=COLOR_ACCENT_HOVER
-                        ).pack(anchor="w", padx=8, pady=1)
-        ctk.CTkLabel(body, text="Ohne Haken wird die zuletzt angezeigte Liste exportiert "
-                                "(max. 200 je Währung).",
-                     font=ctk.CTkFont(size=11), text_color=COLOR_TEXT_DIM,
-                     wraplength=440, justify="left").pack(anchor="w", padx=8)
+        _haken(f, "Alle Transaktionen neu laden (vollständig, dauert länger)",
+               self._full_var).pack(anchor="w", pady=3)
+        text(f, "Ohne Haken wird die angezeigte Liste exportiert, höchstens 200 je Währung.",
+             12, farbe=COLOR_TEXT_DIM).pack(fill="x")
 
-        self._err = ctk.CTkLabel(self, text="", font=ctk.CTkFont(size=12),
-                                 text_color=COLOR_ERROR)
-        self._err.pack()
-
-        btns = ctk.CTkFrame(self, fg_color="transparent")
-        btns.pack(fill="x", padx=16, pady=(4, 16))
-        ctk.CTkButton(btns, text="Abbrechen", height=36, fg_color=COLOR_CARD,
-                      hover_color="#2a3a5c", command=self._cancel).pack(side="left", expand=True,
-                                                                         fill="x", padx=(0, 6))
-        ctk.CTkButton(btns, text="Exportieren…", height=36, fg_color=COLOR_ACCENT,
-                      hover_color=COLOR_ACCENT_HOVER, command=self._confirm
-                      ).pack(side="left", expand=True, fill="x", padx=(6, 0))
-        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self._err = text(self, "", 13, farbe=COLOR_ERROR)
+        self._err.pack(fill="x", padx=28, pady=(6, 0))
+        self.knopfzeile(("Abbrechen", self.abbrechen, "neben"),
+                        ("Exportieren", self._confirm, "haupt"))
+        self.fertig()
 
     @staticmethod
     def _set_all(vars_dict, value):
         for v in vars_dict.values():
             v.set(value)
 
-    def _cancel(self):
+    def abbrechen(self):
         self.result = None
         self.destroy()
 
@@ -5270,6 +4254,7 @@ class ExportDialog(ctk.CTkToplevel):
 def main():
     setup_logging()
     ensure_persistent_ca_bundle()
+    _kern_im_hintergrund()  # nach dem CA-Bundle, das requests beim Laden liest
     ctk.set_appearance_mode("dark")
     ctk.set_default_color_theme("dark-blue")
 

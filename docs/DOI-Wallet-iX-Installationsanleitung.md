@@ -1,6 +1,6 @@
 # DOI-Wallet-iX – Installationsanleitung
 
-**Version 0.9.12 (Beta)**
+**Version 0.9.13 (Beta)**
 
 Schritt für Schritt für Einsteiger
 
@@ -21,6 +21,12 @@ empfangen und versenden:
 | USDT (Tether) | Ein Stablecoin, der an den US-Dollar gekoppelt ist |
 | ETH (Ethereum) | Die zweitgrößte Kryptowährung der Welt |
 | wDOI (Wrapped DOI) | DOI als Token auf der Ethereum-Blockchain |
+
+**Neu in v0.9.13:**
+
+- Neue, übersichtliche Oberfläche mit kurzen Erklärungen
+- Schnellerer Start, Wallets und Transaktionsliste öffnen sich deutlich schneller
+- Adresse und Betrag werden schon beim Tippen geprüft
 
 **Neu in v0.9.12:**
 
@@ -143,16 +149,16 @@ Alternativ können die Keys in den **Einstellungen** der App eingegeben oder
 
 ---
 
-## Mehrere Wallets (Tabs)
+## Mehrere Wallets
 
-Sie können bis zu 10 separate Wallets in Tabs verwalten. Jedes Wallet hat
-einen eigenen Seed und eigene Adressen.
+Sie können bis zu 10 getrennte Wallets verwalten. Jedes hat eigene Seed-Wörter
+und eigene Adressen.
 
-- **Klick auf leeren Tab:** Neues Wallet erstellen oder laden
-- **Klick auf geladenen Tab:** Zum Wallet wechseln
-- **Doppelklick auf Tab:** Tab umbenennen
-- **Auto-Reload:** Beim Start werden die zuletzt geöffneten Wallets
-  vorgeschlagen
+- **„Wallet hinzufügen" oben rechts:** weiteres Wallet erstellen oder öffnen
+- **Klick auf ein Wallet:** dorthin wechseln
+- **Doppelklick auf ein Wallet:** umbenennen
+- **Nächster Start:** Die zuletzt geöffneten Wallets werden wieder geöffnet, auf
+  Wunsch mit einem gemeinsamen Passwort
 
 ---
 
@@ -168,13 +174,12 @@ trotzdem senden, müssen aber ausdrücklich bestätigen. Setzen Sie den Wert auf
 0, um das Limit zu deaktivieren. Seit v0.9.7 zählen nur erfolgreich gesendete
 Transaktionen gegen das Limit.
 
-### Undo-Timer
+### Bedenkzeit
 
-Stellen Sie ein, wie viele Sekunden Sie nach dem Senden Zeit haben, die
-Transaktion abzubrechen (10, 30 oder 60 Sekunden). Ein großer Countdown und
-ein roter ABBRECHEN-Button werden angezeigt. Erst nach Ablauf des Timers wird
-die Transaktion tatsächlich ausgeführt. Setzen Sie den Wert auf 0 für
-sofortiges Senden.
+Stellen Sie ein, wie viele Sekunden Sie nach dem Bestätigen Zeit haben, eine
+Sendung abzubrechen (10, 30 oder 60 Sekunden). Ein Countdown läuft, „Abbrechen,
+nicht senden" stoppt ihn. Erst nach Ablauf wird gesendet. Der Wert 0 schaltet
+die Bedenkzeit aus.
 
 ### Passwort-Prüfung beim Senden (seit v0.9.7)
 
@@ -203,8 +208,7 @@ Sekunden – das ist beabsichtigt und schützt vor Angriffen.
 > Ohne Seed-Phrase ist das Guthaben dann verloren.
 
 1. Wallet über „Beenden“ schließen.
-2. Prüfen, ob die Seed-Phrase (24 Wörter) jedes Wallets auf Papier vorliegt,
-   dazu die BIP-39-Passphrase, falls Sie eine verwenden.
+2. Prüfen, ob die Seed-Phrase (24 Wörter) jedes Wallets auf Papier vorliegt.
 3. Alle `.dat`-Dateien an einen sicheren Ort kopieren, bei Bedarf auch
    `tx_notes.json` mit Ihren Transaktions-Notizen.
 4. Erst danach den Ordner löschen. Er kann in `config/config.yaml` Ihre

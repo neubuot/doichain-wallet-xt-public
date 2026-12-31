@@ -39,20 +39,8 @@ SECP256K1_P = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F
 # ============================================================
 
 def _modinv(a: int, m: int) -> int:
-    """Modulare Inverse mittels erweitertem Euklidischem Algorithmus."""
-    if a < 0:
-        a = a % m
-    g, x, _ = _extended_gcd(a, m)
-    if g != 1:
-        raise ValueError("Modulare Inverse existiert nicht")
-    return x % m
-
-
-def _extended_gcd(a: int, b: int) -> tuple[int, int, int]:
-    if a == 0:
-        return b, 0, 1
-    gcd, x1, y1 = _extended_gcd(b % a, a)
-    return gcd, y1 - (b // a) * x1, x1
+    """Modulare Inverse. pow() rechnet sie direkt in C, ValueError ohne Inverse."""
+    return pow(a, -1, m)
 
 
 def point_add(p1: Optional[tuple], p2: Optional[tuple]) -> Optional[tuple]:
