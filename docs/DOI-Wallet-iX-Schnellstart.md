@@ -1,6 +1,6 @@
 # DOI-Wallet-iX – Schnellstart-Anleitung
 
-**Version 0.9.11 (Beta)**
+**Version 0.9.12 (Beta)**
 
 ---
 

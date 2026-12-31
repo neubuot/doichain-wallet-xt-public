@@ -8,7 +8,7 @@ mit XT.com Exchange-Integration.
 
 © 2026 Ottmar Neuburger, WEBanizer AG
 Open Source – MIT License
-https://github.com/neubuot/doichain-wallet-xt
+https://github.com/neubuot/doichain-wallet-xt-public
 """
 
 import os
@@ -109,10 +109,10 @@ def _ca_bundle_path() -> Optional[str]:
 # ──────────────────────────────────────────────
 
 APP_NAME = "DOI-Wallet-iX"
-APP_VERSION = "0.9.11"
+APP_VERSION = "0.9.12"
 COPYRIGHT = "© 2026 Ottmar Neuburger, WEBanizer AG"
 LICENSE_INFO = "Open Source – MIT License"
-GITHUB_URL = "https://github.com/neubuot/doichain-wallet-xt"
+GITHUB_URL = "https://github.com/neubuot/doichain-wallet-xt-public"
 WALLET_FILE = "wallet.dat"
 MAX_WALLET_SLOTS = 10
 

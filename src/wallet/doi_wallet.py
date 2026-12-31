@@ -35,7 +35,7 @@ from typing import Optional
 from .doichain_network import MAINNET
 from .seed_manager import SeedManager
 from .electrumx_client import ElectrumXClient
-from .transaction import UTXO, build_transaction
+from .transaction import FEE_PER_BYTE, UTXO, build_transaction
 from .crypto_utils import (
     validate_address,
     satoshi_to_doi,
@@ -617,7 +617,7 @@ class DoiWallet:
         self,
         recipient: str,
         amount_doi: float,
-        fee_per_byte: int = 5,
+        fee_per_byte: int = FEE_PER_BYTE,
         dry_run: bool = False,
     ) -> dict:
         """Sendet DOI an eine Empfängeradresse."""

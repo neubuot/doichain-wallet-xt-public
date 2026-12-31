@@ -1,6 +1,6 @@
 # DOI-Wallet-iX – Benutzerhandbuch
 
-**Version 0.9.11 (Beta)**
+**Version 0.9.12 (Beta)**
 
 Multi-Chain Desktop Wallet für DOI, TRX, USDT, ETH und wDOI mit XT.com
 Exchange-Integration, Multi-Wallet-Tabs, Transaktions-Notizen, Tageslimit und
@@ -359,6 +359,17 @@ durch echte Entschlüsselung der Wallet-Datei verifiziert (seit v0.9.7).
 ---
 
 ## 13. Changelog
+
+### v0.9.12 – Netzübliche Gebühr beim DOI-Versand
+
+- **FIX DOI-Gebühr (wichtig):** Das Wallet zahlte 10 Satoshi je Byte, normale
+  Doichain-Knoten geben Transaktionen aber erst ab 100 Satoshi je Byte weiter.
+  Sendungen konnten deshalb lange unbestätigt bleiben. Eine übliche Sendung
+  kostet jetzt rund 0,0002 DOI statt 0,00002 DOI.
+- **FIX Link:** Der GitHub-Link in Einstellungen und Diagnose führte ins Leere.
+- Neue Tests: Signaturen aller Währungen und der Orders werden unabhängig
+  nachgerechnet (`tests/test_senden.py`), der DOI-Versand läuft gegen einen
+  echten Doichain-Knoten im abgeschotteten Testnetz (`tools/regtest_versand.py`).
 
 ### v0.9.11 – Sicherheit beim Senden und Handeln
 
