@@ -50,6 +50,7 @@ from mnemonic import Mnemonic
 
 from .bip39_wordlist import get_mnemonic
 from .doi_wallet import DoiWallet
+from .transaction import FEE_PER_BYTE
 from .tron_wallet import TronWallet
 from .tron_network import TRON_MAINNET, TRON_NILE_TESTNET
 from .doichain_network import MAINNET as DOI_MAINNET, TESTNET as DOI_TESTNET
@@ -744,7 +745,7 @@ class WalletManager:
         if chain == "DOI":
             if not self.doi:
                 raise RuntimeError("DOI-Wallet nicht initialisiert")
-            fee_rate = kwargs.get("fee_rate", 10)
+            fee_rate = kwargs.get("fee_rate", FEE_PER_BYTE)
             result = self.doi.send(to_address, amount, fee_per_byte=fee_rate)
             # Indizes nach Send persistieren (Best Effort).
             try:

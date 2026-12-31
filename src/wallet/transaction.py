@@ -462,6 +462,12 @@ def _int_to_der_bytes(n: int) -> bytes:
 # Hilfsfunktionen für Transaktionserstellung
 # ============================================================
 
+# Mindestgebuehr von Doichain Core (DEFAULT_MIN_RELAY_TX_FEE = COIN / 1000 je kB).
+# Darunter reichen Standardknoten eine Transaktion nicht weiter, sie bleibt
+# unbestaetigt haengen, auch wenn der ElectrumX-Server sie angenommen hat.
+FEE_PER_BYTE = 100
+
+
 def _estimate_tx_size(n_inputs: int, n_outputs: int) -> int:
     """
     Schätzt die Größe einer P2PKH-Transaktion in Bytes.
@@ -471,7 +477,7 @@ def _estimate_tx_size(n_inputs: int, n_outputs: int) -> int:
     return 10 + n_inputs * 148 + n_outputs * 34
 
 
-def select_utxos(utxos: list[UTXO], target_value: int, fee_per_byte: int = 5) -> tuple[list[UTXO], int]:
+def select_utxos(utxos: list[UTXO], target_value: int, fee_per_byte: int = FEE_PER_BYTE) -> tuple[list[UTXO], int]:
     """
     Wählt UTXOs für eine Transaktion aus (einfacher Greedy-Algorithmus).
 
@@ -482,7 +488,7 @@ def select_utxos(utxos: list[UTXO], target_value: int, fee_per_byte: int = 5) ->
     Wechselgeld, Rest geht als Gebühr), wird diese akzeptiert.
 
     Hinweis: Die zurückgegebene Gebühr ist nur eine Vorab-Schätzung –
-    build_transaction() passt sie iterativ an die real signierte Größe an.
+    build_transaction() passt sie iterativ an die Obergrenze der Größe an.
 
     Args:
         utxos: Verfügbare UTXOs
@@ -531,7 +537,7 @@ def build_transaction(
     amount_satoshi: int,
     change_address: str,
     keypairs: dict[str, bytes],
-    fee_per_byte: int = 5,
+    fee_per_byte: int = FEE_PER_BYTE,
     dust_threshold: int = 546,
 ) -> Transaction:
     """
@@ -554,10 +560,10 @@ def build_transaction(
             Schlüssel oder Nicht-P2PKH-Inputs.
 
     Hinweis:
-        Die Gebühr wird iterativ an die REAL signierte Größe angepasst:
-        bauen + signieren, Größe messen, required_fee = ceil(size × fee_per_byte),
-        Wechselgeld neu berechnen und bei Abweichung neu bauen/signieren
-        (konvergiert praktisch immer in 1-2 Durchläufen, max. 3 Nachbesserungen).
+        Die Gebühr richtet sich nach der Obergrenze der Größe (längstmögliche
+        Signatur je Input). Die signierte Transaktion ist höchstens so groß,
+        die Gebühr liegt also nie unter fee_per_byte. Reicht sie nach dem Bau
+        nicht, wird mit der richtigen Gebühr neu gebaut (1-2 Durchläufe).
     """
     # 1. Initiale UTXO-Auswahl mit grober Gebühren-Schätzung
     selected_list, fee = select_utxos(utxos, amount_satoshi, fee_per_byte)
@@ -608,15 +614,13 @@ def build_transaction(
         if change > dust_threshold:
             tx.add_output(change_address, change)
 
-        # 4. Signieren und Gebühr gegen die REALE signierte Größe prüfen
-        tx.sign()
+        # 4. Gebühr gegen die Obergrenze der Größe prüfen (unsigniert rechnet
+        #    size mit der längsten Signatur), erst dann signieren
         required_fee = math.ceil(tx.size * fee_per_byte)
         if tx.fee >= required_fee:
-            return tx
+            return tx.sign()
 
         # Gebühr war zu niedrig geschätzt → mit korrigierter Gebühr neu bauen
         fee = required_fee
 
-    # Nach max. Iterationen: letzter Stand weicht höchstens um wenige
-    # Satoshi (DER-Signatur-Längen-Jitter von ±1 Byte pro Input) ab.
-    return tx
+    raise ValueError("Gebühr ließ sich nicht berechnen, es wurde nichts gesendet")
