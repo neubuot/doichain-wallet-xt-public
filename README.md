@@ -19,7 +19,7 @@
 - **Sichere Verschlüsselung** – AES-256-GCM mit scrypt KDF
 - **BIP-39 Seed** – 24-Wort Seed-Phrase, ein Seed für alle Chains
 - **QR-Codes** – Empfangsadressen als QR-Code
-- **Desktop GUI** – Modernes Dark-Theme mit CustomTkinter
+- **Desktop GUI** – Aufgeräumte dunkle Oberfläche mit CustomTkinter
 - **CLI-Modus** – Interaktive Kommandozeile (`wallet_app.py`)
 
 ---
@@ -96,7 +96,11 @@ doichain-wallet-xt-public/
 ├── requirements.txt        # Python-Abhängigkeiten
 ├── config/
 │   └── config.yaml         # API-Keys (nicht im Repo)
+├── assets/                 # Programmsymbol
 └── src/
+    ├── ui/
+    │   ├── theme.py            # Farben, Schriften, Symbole, Zahlen
+    │   └── bausteine.py        # Dialoge, Felder, Transaktionsliste
     ├── wallet/
     │   ├── wallet_manager.py   # Unified Wallet Manager
     │   ├── doi_wallet.py       # Doichain (SegWit)

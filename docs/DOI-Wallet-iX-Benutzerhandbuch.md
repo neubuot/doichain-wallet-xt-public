@@ -1,10 +1,10 @@
 # DOI-Wallet-iX – Benutzerhandbuch
 
-**Version 0.9.12 (Beta)**
+**Version 0.9.13 (Beta)**
 
 Multi-Chain Desktop Wallet für DOI, TRX, USDT, ETH und wDOI mit XT.com
-Exchange-Integration, Multi-Wallet-Tabs, Transaktions-Notizen, Tageslimit und
-Undo-Timer.
+Börsenanbindung, bis zu 10 Wallets, Transaktions-Notizen, Tageslimit und
+Bedenkzeit beim Senden.
 
 © 2026 Ottmar Neuburger, WEBanizer AG – MIT License
 
@@ -15,12 +15,12 @@ Undo-Timer.
 1. [Übersicht](#1-übersicht)
 2. [Installation](#2-installation)
 3. [Erster Start](#3-erster-start)
-4. [Multi-Wallet-Tabs](#4-multi-wallet-tabs)
-5. [Dashboard](#5-dashboard)
+4. [Mehrere Wallets](#4-mehrere-wallets)
+5. [Übersicht mit allen Guthaben](#5-übersicht-mit-allen-guthaben)
 6. [Senden](#6-senden)
 7. [Empfangen](#7-empfangen)
 8. [Transaktionen und Notizen](#8-transaktionen-und-notizen)
-9. [Exchange (XT.com)](#9-exchange-xtcom)
+9. [Börse (XT.com)](#9-börse-xtcom)
 10. [Einstellungen und Sicherheit](#10-einstellungen-und-sicherheit)
 11. [Sicherheit und Backup](#11-sicherheit-und-backup)
 12. [Fehlerbehebung](#12-fehlerbehebung)
@@ -40,8 +40,18 @@ DOI-Wallet-iX ist eine Multi-Chain Desktop-Wallet mit folgenden Währungen:
 | ETH | Ethereum | Account-basiert |
 | wDOI | Ethereum (ERC-20) | Token |
 
-Dazu: XT.com Exchange-Anbindung, bis zu 10 Wallet-Tabs, Transaktions-Notizen,
-Tageslimit und Undo-Timer.
+Dazu: Anbindung an die Börse XT.com, bis zu 10 Wallets, Transaktions-Notizen,
+Tageslimit und Bedenkzeit.
+
+Links stehen die sechs Seiten: Übersicht, Senden, Empfangen, Transaktionen,
+Börse und Einstellungen. Darunter zeigen drei Punkte die Verbindung zu DOI,
+Tron und ETH (grün verbunden, rot getrennt). Oben wechseln Sie zwischen Ihren
+Wallets.
+
+**Zahlen:** Das Wallet schreibt Beträge mit Dezimalkomma und einer schmalen
+Lücke als Tausendertrenner, zum Beispiel 1 250,5 DOI. Bei der Eingabe gelten
+Komma und Punkt als Dezimalzeichen. Eingaben mit beiden Zeichen (1.250,50)
+lehnt das Wallet ab, weil sie mehrdeutig sind.
 
 ---
 
@@ -73,74 +83,84 @@ python wallet_gui.py
 
 ## 3. Erster Start
 
-Beim Start erscheint der Startup-Dialog:
+Beim ersten Start fragt das Programm, was Sie tun möchten:
 
-- **Wallet öffnen** – Bestehende `wallet.dat` mit Passwort laden
-- **Neues Wallet erstellen** – Neue 24-Wort Seed-Phrase generieren
-- **Wallet wiederherstellen (Seed)** – Aus 24 Wörtern wiederherstellen
-- **Andere Datei laden** – `wallet.dat` von beliebigem Speicherort
+- **Neues Wallet erstellen:** Passwort mit mindestens 8 Zeichen vergeben. Danach
+  erscheinen 24 Seed-Wörter.
+- **Mit Seed-Wörtern wiederherstellen:** 12, 18 oder 24 Wörter eingeben und ein
+  neues Passwort vergeben.
+- **Andere Wallet-Datei öffnen:** eine `.dat`-Datei von einem anderen Ort wählen.
 
-**Wichtig:** Seed-Phrase auf Papier notieren!
+Liegt neben dem Programm schon ein Wallet, fragt es direkt nach dessen Passwort.
+Die Eingabetaste bestätigt jeden Schritt.
 
-**Hinweis zur BIP-39-Passphrase (seit v0.9.7):** Wenn Sie Ihr Wallet mit einer
-zusätzlichen Passphrase („25. Wort") erstellt haben, wird diese beim Laden
-geprüft. Eine falsche oder fehlende Passphrase führt zu einer klaren
-Fehlermeldung – statt wie früher stillschweigend ein leeres Wallet mit
-anderen Adressen anzuzeigen.
+**Wichtig:** Schreiben Sie die Seed-Wörter auf Papier. Das Fenster lässt sich
+erst weiterklicken, wenn Sie das bestätigt haben.
+
+**Hinweis zur BIP-39-Passphrase:** Die Oberfläche hat kein Feld für eine
+zusätzliche Passphrase („25. Wort"). Ein Seed, der mit einer solchen Passphrase
+benutzt wurde, führt hier zu anderen Adressen und damit zu einem leeren Wallet.
+Verwenden Sie dafür das Programm, in dem das Wallet entstanden ist.
 
 ---
 
-## 4. Multi-Wallet-Tabs
+## 4. Mehrere Wallets
 
-Bis zu 10 separate Wallets in Tabs. Jedes mit eigenem Seed, eigenen Adressen
-und eigenen Guthaben.
+Bis zu 10 getrennte Wallets, jedes mit eigenen Seed-Wörtern, Adressen und
+Guthaben.
 
-### 4.1 Tab-Leiste
+### 4.1 Wechseln
 
-Oben im Fenster. Geladene Wallets sind farblich hervorgehoben. Pfeil-Buttons
-zum Scrollen.
+Die Leiste oben zeigt alle bekannten Wallets. Ein Klick wechselt, das aktive
+ist hervorgehoben. Ein Schloss bedeutet: noch nicht geöffnet, beim Klick kommt
+die Passwortfrage. Passen nicht alle in die Leiste, erscheinen Pfeile.
 
-### 4.2 Neues Wallet in Tab
+### 4.2 Wallet hinzufügen
 
-Klick auf leeren Tab öffnet den Startup-Dialog.
+Der Knopf „Wallet hinzufügen" oben rechts öffnet den Startdialog für ein
+weiteres Wallet.
 
-### 4.3 Tab umbenennen
+### 4.3 Umbenennen
 
-Doppelklick auf Tab-Name (z. B. „Haupt-Wallet", „Spar-Wallet").
+Doppelklick oder Rechtsklick auf das Wallet (z. B. „Haupt", „Sparen").
 
-### 4.4 Auto-Reload
+### 4.4 Beim nächsten Start
 
-Beim Start werden die zuletzt geöffneten Wallets vorgeschlagen. Passwörter
-werden einzeln pro Wallet abgefragt. Einzelne Wallets können übersprungen
-werden.
+Das Programm öffnet die zuletzt benutzten Wallets wieder und fragt je Wallet das
+Passwort ab. Haben mehrere dasselbe Passwort, setzen Sie den Haken „Dasselbe
+Passwort für die weiteren Wallets verwenden". Einzelne Wallets lassen sich
+überspringen.
 
 ### 4.5 Dateien
 
-Jedes Wallet als separate Datei: `wallet-1.dat`, `wallet-2.dat`, etc.
-Bestehende `wallet.dat` wird automatisch als Wallet-1 erkannt.
+Jedes Wallet ist eine eigene Datei: `wallet-1.dat`, `wallet-2.dat` und so
+weiter. Liegen solche Dateien neben dem Programm, zum Beispiel nach dem Umzug auf
+einen neuen PC, findet es sie selbst, ebenso eine ältere `wallet.dat`.
 
 ---
 
-## 5. Dashboard
+## 5. Übersicht mit allen Guthaben
 
-Zeigt alle Salden (DOI, TRX, USDT, ETH, wDOI), Adressen, Portfolio-Wert in
-USDT und Verbindungsstatus. „Aktualisieren" lädt alle Daten neu.
+Oben steht der geschätzte Gesamtwert in USDT mit den Knöpfen „Senden" und
+„Empfangen", darunter jede Währung mit Guthaben, dann Ihre Adressen zum
+Kopieren. „Aktualisieren" lädt alles neu.
 
-**Saldo-Status (seit v0.9.8):** Konnte ein Saldo nicht vollständig abgerufen
-werden, zeigt das Dashboard das nicht mehr als „0" an. Stattdessen erscheint
-der letzte bekannte Stand mit dem Zeichen ⚠ (gelb) oder „–", falls noch nie
-ein Wert geladen werden konnte, dazu eine gelbe Hinweiszeile unter den
-Karten (zum Beispiel „DOI: letzter bekannter Stand"). In diesem Fall
-Netzwerk prüfen und „Aktualisieren" drücken.
-
-Die Transaktionsliste aktualisiert sich automatisch alle 60 Sekunden, solange
-die Transaktions-Seite geöffnet ist (seit v0.9.6).
+**Wenn ein Abruf fehlschlägt:** Das Wallet zeigt dann nicht „0", sondern den
+letzten bekannten Stand mit ⚠ oder „–", falls noch nie ein Wert geladen wurde.
+Ein gelber Hinweis nennt die betroffene Währung. Bitte Netzwerk prüfen und
+„Aktualisieren" drücken.
 
 ---
 
 ## 6. Senden
 
-Währung wählen, Empfängeradresse und Betrag eingeben, bestätigen.
+1. Währung wählen. Darunter steht das verfügbare Guthaben und welche Gebühr das
+   Netzwerk verlangt.
+2. Empfängeradresse eingeben oder mit „Einfügen" aus der Zwischenablage holen.
+   Ob die Adresse gültig ist, sehen Sie sofort.
+3. Betrag eingeben. Das Wallet zeigt den ungefähren Wert in USDT.
+4. „Prüfen und senden" öffnet die Bestätigung mit der vollständigen Adresse.
+   Erst mit dem Wallet-Passwort geht die Sendung hinaus.
 
 ### 6.1 Sicherheits-Prüfungen beim Senden
 
@@ -151,7 +171,7 @@ Beim Senden werden automatisch folgende Prüfungen durchgeführt:
   Netzwerke (z. B. versehentlich eingefügte Bitcoin-Adressen) werden
   abgelehnt. Das schützt vor unwiederbringlichem Geldverlust.
 - **Saldo-Prüfung:** Prüft, ob genügend Guthaben vorhanden ist.
-- **Vollständige Adresse (seit v0.9.11):** Bestätigung und Undo-Timer zeigen
+- **Vollständige Adresse (seit v0.9.11):** Bestätigung und Bedenkzeit zeigen
   die ganze Empfängeradresse in Viererblöcken. Bitte vollständig vergleichen.
 - **Tageslimit:** Warnung, falls das EUR-Tageslimit überschritten wird.
   Seit v0.9.7 wird das Limit nur noch durch tatsächlich erfolgreiche
@@ -159,9 +179,10 @@ Beim Senden werden automatisch folgende Prüfungen durchgeführt:
   zählen nicht mehr.
 - **Passwort-Bestätigung:** Das Wallet-Passwort wird wirklich gegen die
   verschlüsselte Wallet-Datei geprüft (seit v0.9.7). Ein falsches Passwort
-  führt zu „❌ Falsches Passwort!". Die Prüfung dauert ein bis zwei
+  führt zu „Falsches Passwort". Die Prüfung dauert ein bis zwei
   Sekunden – das ist beabsichtigt (starke Schlüsselableitung).
-- **Undo-Timer:** Countdown mit Abbruch-Möglichkeit (falls aktiviert).
+- **Bedenkzeit:** Countdown mit Abbruch-Möglichkeit (falls eingeschaltet).
+- **Keine Doppelsendung:** Solange eine Sendung läuft, startet keine zweite.
 - **Transaktions-Verifikation (Tron, seit v0.9.7):** Vor dem Signieren wird
   lokal verifiziert, dass die vom Netzwerk vorbereitete Transaktion exakt dem
   gewünschten Empfänger und Betrag entspricht. Manipulierte Server-Antworten
@@ -171,8 +192,9 @@ Beim Senden werden automatisch folgende Prüfungen durchgeführt:
 
 Schlägt eine Transaktion fehl, erscheint seit v0.9.7 immer eine sichtbare
 Fehlermeldung mit der Ursache (z. B. Netzwerkfehler, Rate-Limit). Es gibt
-keine falschen Erfolgsmeldungen mehr: „✅ Gesendet!" erscheint nur, wenn die
-Transaktion tatsächlich an das Netzwerk übergeben wurde.
+keine falschen Erfolgsmeldungen mehr: „Gesendet" erscheint nur, wenn die
+Transaktion tatsächlich an das Netzwerk übergeben wurde. Danach lässt sich die
+Transaktions-ID kopieren, und die Felder sind wieder leer.
 
 Bei TronGrid-Rate-Limits (Fehler 429) versucht das Wallet den Versand
 automatisch bis zu dreimal erneut. Tritt der Fehler dauerhaft auf, hilft ein
@@ -182,18 +204,21 @@ kostenloser TronGrid-API-Key (siehe Abschnitt 10.1).
 
 ## 7. Empfangen
 
-Adressen mit QR-Codes für alle Netzwerke. Klick auf Adresse zum Kopieren.
+Währung wählen, dann erscheint die passende Adresse mit QR-Code und einem
+Hinweis, was an diese Adresse gesendet werden darf. „Adresse kopieren" legt sie
+in die Zwischenablage. USDT kommen nur über das Netzwerk Tron (TRC-20) an.
 
-Bei DOI wird bei jedem Aufruf der Empfangen-Seite eine frische Adresse
-erzeugt (seit v0.9.6) – das verbessert die Privatsphäre. Alle früheren
+Bei DOI entsteht bei jedem Aufruf der Seite eine frische Adresse, „Neue
+Adresse" erzeugt eine weitere. Das schützt die Privatsphäre. Alle früheren
 Adressen bleiben dauerhaft gültig.
 
 ---
 
 ## 8. Transaktionen und Notizen
 
-Die Transaktionshistorie zeigt alle ein- und ausgehenden Transaktionen.
-Filter-Tabs: Alle, DOI, TRX, USDT, ETH, wDOI.
+Die Liste zeigt alle Eingänge und Ausgänge, nach Tagen geordnet. Oben filtern
+Sie nach Währung. Solange die Seite offen ist, aktualisiert sie sich alle 60
+Sekunden. Ein Klick auf eine Zeile öffnet die Einzelheiten.
 
 Seit v0.9.8 werden je Währung bis zu 200 Einträge geladen (vorher 20, dadurch
 fehlten ältere Buchungen). Schlägt der Abruf einer Chain fehl, erscheint oben
@@ -202,35 +227,34 @@ Liste. Die vollständige Historie liefert der Export (Abschnitt 8.4).
 
 ### 8.1 Bestätigungen
 
-Jede Transaktion zeigt den Bestätigungs-Status: Anzahl Bestätigungen oder
-„Unbestätigt" (in Gelb) für noch nicht bestätigte Transaktionen. Unbestätigte
-Transaktionen werden oben in der Liste angezeigt.
+Jede Zeile zeigt den Stand: „Wartet auf Bestätigung" (gelb), die Zahl der
+Bestätigungen oder „Bestätigt". Wartende Transaktionen stehen oben.
 
-### 8.2 Transaktions-Notizen
+### 8.2 Einzelheiten und Notizen
 
-Klicken Sie auf eine Transaktion, um eine persönliche Notiz hinzuzufügen.
-Beispiele: „Bezahlung für Website", „Rückzahlung an Max",
-„Test-Überweisung". Die Notiz wird unter der Transaktion angezeigt und bleibt
-nach einem Neustart erhalten (gespeichert in `tx_notes.json`).
+Ein Klick auf eine Transaktion zeigt Betrag, Zeit, Adressen, Block und die
+Transaktions-ID. Dort schreiben Sie auch eine eigene Notiz, zum Beispiel
+„Bezahlung für Website". Sie erscheint in der Liste, bleibt nach einem Neustart
+erhalten und liegt nur auf diesem PC (`tx_notes.json`).
 
-### 8.3 TX-Hash kopieren
+### 8.3 Transaktions-ID kopieren
 
-Klick auf den (gekürzten) Transaktions-Hash kopiert die vollständige TX-ID in
-die Zwischenablage (seit v0.9.6) – praktisch für Block-Explorer.
+Adressen und Transaktions-ID lassen sich in den Einzelheiten kopieren, zum
+Beispiel für einen Block-Explorer.
 
 ### 8.4 Export als CSV oder Excel (seit v0.9.8)
 
-Der Button „⬇ Export" oben rechts auf der Transaktions-Seite exportiert die
+Der Knopf „Export" oben rechts auf der Transaktions-Seite exportiert die
 Transaktionen je Wallet und je Währung, zum Beispiel für die Buchhaltung.
 
 Im Dialog wählen Sie:
 
-- **Wallets:** ein oder mehrere geladene Wallet-Tabs (vorausgewählt ist der
-  aktive Tab, „Alle" wählt alle geladenen Wallets).
+- **Wallets:** ein oder mehrere geöffnete Wallets (vorausgewählt ist das
+  aktive, „Alle auswählen" nimmt alle geöffneten).
 - **Währungen:** DOI, TRX, USDT, ETH, wDOI (beliebig kombinierbar).
 - **Format:** CSV (Semikolon-getrennt, Dezimalkomma, UTF-8 mit BOM, öffnet
   sich in deutschem Excel per Doppelklick) oder Excel-Arbeitsmappe (.xlsx).
-- **Umfang:** „Alle Transaktionen vollständig neu laden" lädt die komplette
+- **Umfang:** „Alle Transaktionen neu laden" lädt die komplette
   Historie aller Seiten (empfohlen, dauert je nach Wallet länger). Ohne
   Haken wird die zuletzt angezeigte Liste exportiert (maximal 200 Einträge je
   Währung).
@@ -253,14 +277,18 @@ fehlgeschlagen, meldet das Ergebnisfenster „unvollständig".
 
 ---
 
-## 9. Exchange (XT.com)
+## 9. Börse (XT.com)
 
-Integrierter DOI/USDT-Handel über XT.com. Orderbuch, Kauf/Verkauf,
-Exchange-Guthaben, Marktdaten. API-Key unter Einstellungen eintragen.
+Kurs, Orderbuch und Preisrechner sehen Sie ohne Konto. Zum Handeln brauchen Sie
+ein Konto bei XT.com und dessen API-Schlüssel, den Sie unter „Einstellungen"
+eintragen. Erst dann erscheinen Order-Formular, offene Orders und Guthaben.
 
-Seit v0.9.11 zeigt das Wallet jede Order vor dem Absenden mit Menge, Preis und
-Gesamtwert an und verlangt das Wallet-Passwort. Market-Käufe sind nicht
-möglich, bitte eine Limit-Order verwenden.
+- **Order:** Kaufen oder Verkaufen, Limit oder Markt, Menge und Preis. Der
+  Gesamtwert rechnet sich beim Tippen mit. Vor dem Absenden zeigt das Wallet
+  alle Angaben und verlangt das Wallet-Passwort. Kaufen geht nur mit Limit.
+- **Offene Orders:** „Alle stornieren" fragt vorher nach.
+- **Preisrechner:** zeigt den Durchschnittspreis, den eine Menge beim aktuellen
+  Orderbuch wirklich kosten oder bringen würde.
 
 **Empfehlung:** Erstellen Sie den XT.com-API-Key ohne Auszahlungs-Berechtigung
 (Withdrawal) und mit IP-Whitelist – das Wallet benötigt nur Trading-Rechte.
@@ -271,7 +299,8 @@ möglich, bitte eine Limit-Order verwenden.
 
 ### 10.1 API-Schlüssel
 
-TronGrid- und XT.com-API-Keys eingeben und speichern.
+Freiwillig. TronGrid- und XT.com-Schlüssel eintragen und „Schlüssel speichern"
+drücken.
 
 - **TronGrid-API-Key (empfohlen):** Ohne Key sind Tron-Anfragen stark
   limitiert; es kann zu „429 Too Many Requests"-Fehlern kommen. Ein
@@ -294,15 +323,15 @@ aber ausdrücklich bestätigen. Wert 0 = kein Limit. Nur erfolgreich gesendete
 Transaktionen zählen gegen das Limit. Ist der DOI-Kurs nicht geladen, warnt das
 Wallet, weil es den Wert nicht berechnen kann (seit v0.9.11).
 
-**Undo-Timer (Sekunden):**
+**Bedenkzeit (Sekunden):**
 Wählen Sie 10, 30 oder 60 Sekunden. Nach dem Bestätigen einer Transaktion
-erscheint ein großer Countdown. Solange der läuft, können Sie die Transaktion
-mit dem roten ABBRECHEN-Button stoppen. Erst nach Ablauf wird gesendet.
+läuft ein Countdown. Solange können Sie mit „Abbrechen, nicht senden"
+stoppen. Erst nach Ablauf wird gesendet.
 Wert 0 = sofortiges Senden.
 
 ### 10.3 Wallet-Diagnose
 
-**Tiefensuche (seit v0.9.9):** Der Knopf im Diagnose-Fenster durchsucht beide
+**Tiefensuche (seit v0.9.9):** Der Knopf „Tiefensuche starten" im Diagnose-Fenster durchsucht beide
 Adressketten mit einer Lücke von 300 Adressen und findet Guthaben auf hohen
 Indizes, zum Beispiel aus Wallets, die mit v0.9.5 bis v0.9.8 benutzt wurden.
 Die Suche dauert je nach Server ein bis zwei Minuten, danach werden Salden
@@ -310,27 +339,25 @@ und Transaktionsliste neu geladen und die Zustandsdatei gespeichert. Die
 Diagnose zeigt außerdem den nächsten freien und den letzten benutzten Index
 je Kette.
 
-Der Diagnose-Button zeigt technische Details: Bekannte Adressen,
+„Wallet-Diagnose" zeigt technische Einzelheiten: Bekannte Adressen,
 ElectrumX-Status, Balancen pro Adresse, Tron/ETH-Status. Nützlich für die
 Fehlerbehebung. Die Diagnose läuft seit v0.9.7 im Hintergrund – die Oberfläche
 bleibt dabei bedienbar.
 
-### 10.4 Seed-Phrase anzeigen
+### 10.4 Seed-Wörter anzeigen
 
-Zeigt die 24-Wort Seed-Phrase nach Passwort-Eingabe. Das Passwort wird dabei
+Zeigt die Seed-Wörter nach Eingabe des Passworts. Das Passwort wird dabei
 durch echte Entschlüsselung der Wallet-Datei verifiziert (seit v0.9.7).
 
 ---
 
 ## 11. Sicherheit und Backup
 
-- **Seed-Phrase:** Offline auf Papier aufbewahren. Bei Multi-Wallet hat jeder
-  Tab eine eigene Seed-Phrase.
+- **Seed-Phrase:** Offline auf Papier aufbewahren. Bei mehreren Wallets hat
+  jedes eine eigene Seed-Phrase.
 - **Wallet-Dateien:** Regelmäßig alle `.dat`-Dateien sichern. Verschlüsselung:
   AES-256-GCM mit scrypt-Schlüsselableitung. Seit v0.9.7 werden die Dateien
   mit restriktiven Zugriffsrechten angelegt.
-- **BIP-39-Passphrase:** Falls verwendet, gehört sie zum Backup dazu – ohne
-  Passphrase kann das Wallet aus dem Seed nicht wiederhergestellt werden.
 - **API-Keys:** `config/config.yaml` enthält Ihre Keys im Klartext – nicht
   weitergeben, nicht in Cloud-Backups mit Dritten teilen.
 
@@ -343,15 +370,15 @@ durch echte Entschlüsselung der Wallet-Datei verifiziert (seit v0.9.7).
 | Problem | Lösung |
 |---------|--------|
 | Wallet startet nicht | Keine andere Instanz laufen lassen. |
-| Salden zeigen 0 | „Aktualisieren" klicken. Verbindungs-Indikatoren prüfen. Diagnose-Button nutzen. Seit v0.9.8 bleibt bei Netzwerkfehlern der letzte bekannte Saldo mit ⚠ stehen, und eine gelbe Hinweiszeile nennt die betroffene Währung. |
-| Guthaben fehlt nach Neuinstallation oder neuer Zustandsdatei, obwohl der Seed stimmt | Fehler in v0.9.5 bis v0.9.8: Neue Adressen wurden ab Index 50 vergeben, eine frische Adresssuche hörte nach 50 leeren Adressen auf und sah sie nie. Seit v0.9.9 sucht das Wallet automatisch weiter. Falls trotzdem etwas fehlt: Einstellungen, Wallet-Diagnose, „Tiefensuche (Gap 300)". |
+| Salden zeigen 0 | „Aktualisieren" klicken. Punkte unten links prüfen. Wallet-Diagnose nutzen. Seit v0.9.8 bleibt bei Netzwerkfehlern der letzte bekannte Saldo mit ⚠ stehen, und eine gelbe Hinweiszeile nennt die betroffene Währung. |
+| Guthaben fehlt nach Neuinstallation oder neuer Zustandsdatei, obwohl der Seed stimmt | Fehler in v0.9.5 bis v0.9.8: Neue Adressen wurden ab Index 50 vergeben, eine frische Adresssuche hörte nach 50 leeren Adressen auf und sah sie nie. Seit v0.9.9 sucht das Wallet automatisch weiter. Falls trotzdem etwas fehlt: Einstellungen, Wallet-Diagnose, „Tiefensuche starten". |
 | „Wallet-Fehler: Language not detected" | Betraf v0.9.7 und älter: Die EXE entpackt sich in einen temporären Ordner, den Windows (Speicheroptimierung, Datenträgerbereinigung) oder ein Virenscanner bei tagelang laufender App aufräumen kann. Danach fehlt die BIP-39-Wortliste, und weitere Wallets lassen sich nicht öffnen. Sofortlösung: Wallet beenden und neu starten. Seit v0.9.8 ist die Wortliste fest in das Programm eingebettet, der Fehler kann nicht mehr auftreten. |
-| Salden oder Transaktionen fehlen nur bei manchen Tabs | Bei vielen gleichzeitig geladenen Wallets bricht der ElectrumX-Server einzelne Abfragen ab. Seit v0.9.8 wird das als ⚠ bzw. „Liste unvollständig" angezeigt. „Aktualisieren" bzw. 🔄 im jeweiligen Tab wiederholt den Abruf. |
-| ETH zeigt ✕ | Internetverbindung prüfen. ETH benötigt RPC-Verbindung. Bei älteren EXE-Builds: auf v0.9.7 aktualisieren (Bundling-Fehler behoben). |
+| Salden oder Transaktionen fehlen nur bei manchen Wallets | Bei vielen gleichzeitig geladenen Wallets bricht der ElectrumX-Server einzelne Abfragen ab. Seit v0.9.8 wird das als ⚠ bzw. „Liste unvollständig" angezeigt. Der Knopf zum Neuladen im jeweiligen Wallet wiederholt den Abruf. |
+| Der Punkt bei ETH ist rot | Internetverbindung prüfen. ETH benötigt RPC-Verbindung. Bei älteren EXE-Builds: auf v0.9.7 aktualisieren (Bundling-Fehler behoben). |
 | „429 Too Many Requests" (Tron) | TronGrid-Rate-Limit. Das Wallet versucht es automatisch erneut. Dauerhaft: kostenlosen API-Key auf trongrid.io erstellen und unter Einstellungen eintragen. |
-| „❌ Falsches Passwort!" beim Senden | Das Wallet-Passwort wurde falsch eingegeben (wird seit v0.9.7 wirklich geprüft). |
-| „Passphrase oder Wallet-Daten stimmen nicht überein" | Das Wallet wurde mit BIP-39-Passphrase erstellt – beim Laden dieselbe Passphrase angeben. |
-| Exchange zeigt keine Daten | API-Keys unter Einstellungen prüfen. Fehlermeldungen enthalten seit v0.9.7 die konkrete Ursache der Exchange-API. |
+| „Falsches Passwort" beim Senden | Das Wallet-Passwort wurde falsch eingegeben (wird seit v0.9.7 wirklich geprüft). |
+| „Passphrase oder Wallet-Daten stimmen nicht überein" | Die Datei gehört zu einem Wallet mit BIP-39-Passphrase oder ist beschädigt. Die Oberfläche hat kein Feld für eine Passphrase (Abschnitt 3). |
+| Die Börse zeigt keine Daten | API-Keys unter Einstellungen prüfen. Fehlermeldungen enthalten seit v0.9.7 die konkrete Ursache der Exchange-API. |
 | Transaktion fehlgeschlagen | Genügend Guthaben plus Gebühren vorhanden? Fehlermeldung beachten – sie nennt die Ursache. |
 | Windows SmartScreen | „Weitere Informationen" → „Trotzdem ausführen". |
 | Charmap-Fehler beim Öffnen | `wallet.dat` umbenennen, Wallet per Seed wiederherstellen. |
@@ -359,6 +386,29 @@ durch echte Entschlüsselung der Wallet-Datei verifiziert (seit v0.9.7).
 ---
 
 ## 13. Changelog
+
+### v0.9.13 – Neue Oberfläche, deutlich schneller
+
+- **NEU: Oberfläche von Grund auf überarbeitet.** Klare Übersicht mit Gesamtwert,
+  einheitliche Knöpfe und Symbole, kurze Erklärungen dort, wo man sie braucht,
+  eigenes Programmsymbol.
+- **Einfacher bedienen:** Adresse und Betrag werden schon beim Tippen geprüft,
+  Transaktionen öffnen sich mit einem Klick samt Notiz, die Börse zeigt das
+  Order-Formular erst mit hinterlegtem API-Schlüssel, ein gemeinsames Passwort
+  öffnet mehrere Wallets.
+- **Schneller:** Das Fenster erscheint nach rund 2 statt 5 Sekunden, ein Wallet
+  öffnet sich in etwa der halben Zeit, die Transaktionsliste ist sofort da,
+  auch mit Tausenden Einträgen.
+- Beträge mit Dezimalkomma. Mehrdeutige Eingaben wie 1.250,50 werden abgelehnt,
+  statt falsch gelesen zu werden.
+- Während einer laufenden Sendung startet keine zweite.
+- Wallet-Dateien neben dem Programm werden auch ohne `tab_config.json` gefunden,
+  zum Beispiel nach dem Umzug auf einen neuen PC.
+- **FIX Fenster:** Auf Bildschirmen mit hoher Skalierung waren Dialoge
+  abgeschnitten. Ein Dialog oder das Hauptfenster konnte unsichtbar bleiben.
+- **FIX Export:** Nach einem Wechsel des Wallets während des Ladens konnte der
+  Export ohne vollständiges Neuladen eine unfertige Liste enthalten.
+- Neue Tests (`tests/test_v0913.py`).
 
 ### v0.9.12 – Netzübliche Gebühr beim DOI-Versand
 

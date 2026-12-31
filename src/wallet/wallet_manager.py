@@ -330,8 +330,9 @@ class WalletManager:
         if HAS_ETH:
             try:
                 self.eth = EthWallet()
+                # Nicht verbinden: das wartet auf den Server und hielte das
+                # Oeffnen auf. Siehe connect_eth(), sonst bei der ersten Abfrage.
                 self.eth.from_mnemonic(self._mnemonic)
-                self.eth.connect()
                 logger.info(f"ETH-Wallet initialisiert: {self.eth.address}")
             except Exception as e:
                 # Nur Typ + Kurztext loggen: Fremdbibliotheken (eth_account)
@@ -841,6 +842,10 @@ class WalletManager:
     # Netzwerk-Status
     # ──────────────────────────────────────────
 
+    def connect_eth(self) -> bool:
+        """Verbindet mit dem Ethereum-Netzwerk (wartet auf den Server)."""
+        return bool(self.eth and self.eth.connect())
+
     def connect_doi(self, host: str = None, port: int = None) -> bool:
         """Verbindet das DOI-Wallet mit einem ElectrumX-Server."""
         if not self.doi:
@@ -874,7 +879,7 @@ class WalletManager:
         Prüft die Verbindung zu allen Netzwerken.
 
         Returns:
-            {"doi": bool, "tron": bool}
+            {"doi": bool, "tron": bool, "eth": bool}
         """
         result = {}
 
@@ -892,7 +897,7 @@ class WalletManager:
 
         if self.eth:
             try:
-                result["eth"] = self.eth.is_connected
+                result["eth"] = self.eth.is_connected or bool(self.eth.connect())
             except Exception:
                 result["eth"] = False
 

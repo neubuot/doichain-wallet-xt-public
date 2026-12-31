@@ -25,7 +25,7 @@ class TestAddress(unittest.TestCase):
 
 
 class TestOrder(unittest.TestCase):
-    def _place(self, side="BUY", typ="LIMIT", quantity="100", price="0.02",
+    def _place(self, side="Kaufen", typ="Limit", quantity="100", price="0.02",
                password="richtig", wallet=True):
         """Gibt aus, was an die Boerse ging, was der Dialog zeigte und den Status."""
         app = SimpleNamespace(
@@ -52,12 +52,12 @@ class TestOrder(unittest.TestCase):
         self.assertEqual(sent, [mock.call("buy", 0.02, 100.0)])
         shown = dialog.call_args.kwargs
         self.assertIn("100 DOI KAUFEN", shown["detail"])
-        self.assertIn("0.02 USDT", shown["message"])
-        self.assertIn("2.0000 USDT", shown["message"])
+        self.assertIn("0,02 USDT", shown["message"])
+        self.assertIn("2,00 USDT", shown["message"])
         self.assertIn("#7", status)
 
     def test_confirmed_market_sell(self):
-        sent, dialog, _ = self._place(side="SELL", typ="MARKET", price="")
+        sent, dialog, _ = self._place(side="Verkaufen", typ="Markt", price="")
         self.assertEqual(sent, [mock.call("sell", 100.0)])
         self.assertIn("100 DOI VERKAUFEN", dialog.call_args.kwargs["detail"])
 
@@ -70,7 +70,7 @@ class TestOrder(unittest.TestCase):
     def test_invalid_input_is_rejected_before_the_dialog(self):
         for kw in ({"quantity": "-5"}, {"quantity": "0"}, {"quantity": "nan"},
                    {"quantity": "x"}, {"price": "-1"}, {"price": "inf"}, {"price": ""},
-                   {"typ": "MARKET"}):
+                   {"typ": "Markt"}):
             with self.subTest(kw):
                 sent, dialog, status = self._place(**kw)
                 self.assertEqual(sent, [])
@@ -84,10 +84,9 @@ class TestDailyLimit(unittest.TestCase):
         app = SimpleNamespace(_price_doi=price, _daily_limit_eur=limit,
                               _get_today_sent_eur=lambda: 10.0)
         app._estimate_eur_value = lambda a, c: WalletApp._estimate_eur_value(app, a, c)
-        app.wait_window = lambda dialog: setattr(dialog, "_result", answer)
-        with mock.patch.object(wallet_gui, "ctk") as ctk:
-            result = WalletApp._check_daily_limit(app, amount, chain)
-        return result, " ".join(c.kwargs["text"] for c in ctk.CTkLabel.call_args_list)
+        app._rueckfrage = mock.Mock(return_value=answer)
+        result = WalletApp._check_daily_limit(app, amount, chain)
+        return result, " ".join(" ".join(c.args) for c in app._rueckfrage.call_args_list)
 
     def test_missing_price_warns(self):
         for chain in ("DOI", "wDOI"):
@@ -101,7 +100,7 @@ class TestDailyLimit(unittest.TestCase):
         self.assertEqual(self._check("DOI", 100, 0.02), (True, ""))
         result, text = self._check("DOI", 10_000, 0.02)
         self.assertFalse(result)
-        self.assertIn("ueberschritten", text)
+        self.assertIn("überschritten", text)
 
     def test_no_dialog_when_not_needed(self):
         self.assertEqual(self._check("DOI", 1_000_000, 0.0, limit=0), (True, ""))

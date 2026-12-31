@@ -1,6 +1,6 @@
 # DOI-Wallet-iX – Schnellstart-Anleitung
 
-**Version 0.9.12 (Beta)**
+**Version 0.9.13 (Beta)**
 
 ---
 
@@ -10,48 +10,47 @@ Starten Sie `DOI-Wallet-iX.exe`.
 
 ## Schritt 2: Wallet erstellen oder öffnen
 
-- **Neues Wallet:** „Neues Wallet erstellen", 24 Wörter auf Papier notieren,
-  Passwort vergeben.
-- **Bestehendes Wallet:** „Wallet öffnen" und Passwort eingeben.
-- **Wiederherstellen:** „Wallet wiederherstellen (Seed)", 24 Wörter eingeben.
-  Falls Sie eine zusätzliche BIP-39-Passphrase verwenden, diese ebenfalls
-  angeben.
+- **Neues Wallet:** „Neues Wallet erstellen", Passwort mit mindestens 8 Zeichen
+  vergeben, 24 Seed-Wörter auf Papier notieren.
+- **Bestehendes Wallet:** Passwort eingeben. Liegt die Datei woanders, „Andere
+  Wallet-Datei öffnen".
+- **Wiederherstellen:** „Mit Seed-Wörtern wiederherstellen" und 12, 18 oder 24
+  Wörter eingeben.
 
-## Schritt 3: Dashboard
+## Schritt 3: Übersicht
 
-Salden, Adressen und Verbindungsstatus auf einen Blick.
+Gesamtwert, alle Guthaben und Ihre Adressen auf einen Blick. Die drei Punkte
+unten links zeigen die Verbindung.
 
 ## Schritt 4: Empfangen
 
-Tab „Empfangen": Adressen mit QR-Codes. Klick zum Kopieren. Bei DOI wird bei
-jedem Aufruf eine frische Adresse erzeugt – alte Adressen bleiben gültig.
+Währung wählen und „Adresse kopieren" drücken oder den QR-Code zeigen. Bei DOI
+entsteht bei jedem Aufruf eine frische Adresse, alte Adressen bleiben gültig.
+USDT kommen nur über das Netzwerk Tron (TRC-20) an.
 
 ## Schritt 5: Senden
 
-Tab „Senden": Währung, Adresse und Betrag eingeben, mit dem
-**Wallet-Passwort** bestätigen (wird seit v0.9.7 wirklich geprüft, dauert
-1–2 Sekunden). Bei Erfolg erscheint die Transaktions-ID, bei Fehlern eine
-klare Fehlermeldung.
+Währung, Adresse und Betrag eingeben, „Prüfen und senden" drücken, Adresse
+vollständig vergleichen und mit dem **Wallet-Passwort** bestätigen. Bei Erfolg
+erscheint die Transaktions-ID, bei Fehlern eine klare Meldung.
 
 ## Schritt 6: Weitere Wallets (optional)
 
-Klick auf leeren Tab oben für ein weiteres Wallet. Doppelklick zum
-Umbenennen.
+„Wallet hinzufügen" oben rechts. Doppelklick auf ein Wallet zum Umbenennen.
 
-## Schritt 7: Sicherheit konfigurieren (empfohlen)
+## Schritt 7: Schutz einschalten (empfohlen)
 
-Unter „Einstellungen" können Sie ein Tageslimit in EUR setzen und den
-Undo-Timer aktivieren (10–60 Sekunden zum Abbrechen nach dem Senden).
+Unter „Einstellungen" legen Sie ein Tageslimit in EUR und eine Bedenkzeit fest
+(10 bis 60 Sekunden, um eine bestätigte Sendung noch abzubrechen).
 
-**Tipp:** Tragen Sie dort auch einen kostenlosen TronGrid-API-Key ein
-(<https://www.trongrid.io>) – das verhindert „Rate-Limit"-Fehler beim Senden
-von TRX/USDT.
+**Tipp:** Ein kostenloser TronGrid-Schlüssel (<https://www.trongrid.io>) macht
+Abfragen für TRX und USDT zuverlässiger.
 
-## Schritt 8: Transaktions-Notizen
+## Schritt 8: Transaktionen und Notizen
 
-Klicken Sie auf eine Transaktion in der Transaktionsliste, um eine
-persönliche Notiz hinzuzufügen (z. B. „Bezahlung für Webseite"). Klick auf
-den TX-Hash kopiert die vollständige Transaktions-ID.
+Ein Klick auf eine Transaktion zeigt alle Einzelheiten. Dort lässt sich die
+Transaktions-ID kopieren und eine Notiz speichern (z. B. „Bezahlung für
+Website").
 
 ---
 

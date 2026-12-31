@@ -145,9 +145,9 @@ class TestFetchHistory(unittest.TestCase):
     def test_empty_text_distinguishes_states(self):
         app = SimpleNamespace(_hist_loading=True, wm=object(), _hist_data={})
         text = lambda: WalletApp._empty_history_text(app)
-        self.assertIn("geladen...", text())
+        self.assertIn("werden geladen", text())
         app._hist_loading = False
-        self.assertEqual(text(), "Keine Transaktionen gefunden.")
+        self.assertEqual(text(), "Noch keine Transaktionen")
         app._hist_data = {"_incomplete": ["DOI"]}
         self.assertIn("nicht vollständig", text())
 
