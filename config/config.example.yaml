@@ -1,4 +1,4 @@
-﻿# DOI-Wallet-iX – Beispiel-Konfiguration
+# DOI-Wallet-iX – Beispiel-Konfiguration
 # Kopiere diese Datei nach config/config.yaml und trage deine eigenen Keys ein.
 
 doichain:
@@ -31,6 +31,6 @@ wallet:
 
 xt_com:
   api_key: ''              # https://www.xt.com – API-Key aus deinem XT-Account
-  api_secret: ''           # API-Secret aus deinem XT-Account
+  api_secret: ''           # API-Secret, das Programm verschlüsselt es unter Windows
   base_url: https://sapi.xt.com
   symbol: doi_usdt

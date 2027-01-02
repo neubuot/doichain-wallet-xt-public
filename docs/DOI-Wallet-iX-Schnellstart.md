@@ -1,6 +1,6 @@
 # DOI-Wallet-iX – Schnellstart-Anleitung
 
-**Version 0.9.14 (Beta)**
+**Version 0.9.15 (Beta)**
 
 ---
 
@@ -25,13 +25,13 @@ unten links zeigen die Verbindung.
 ## Schritt 4: Empfangen
 
 Währung wählen und „Adresse kopieren" drücken oder den QR-Code zeigen. Bei DOI
-entsteht bei jedem Aufruf eine frische Adresse, alte Adressen bleiben gültig.
+erscheint nach jedem Eingang eine neue Adresse, alte Adressen bleiben gültig.
 USDT kommen nur über das Netzwerk Tron (TRC-20) an.
 
 ## Schritt 5: Senden
 
-Währung, Adresse und Betrag eingeben, „Prüfen und senden" drücken, Adresse
-vollständig vergleichen und mit dem **Wallet-Passwort** bestätigen. Bei Erfolg
+Währung, Adresse und Betrag eingeben, „Prüfen und senden" drücken, Gebühr und
+Adresse vollständig vergleichen und mit dem **Wallet-Passwort** bestätigen. Bei Erfolg
 erscheint die Transaktions-ID, bei Fehlern eine klare Meldung.
 
 ## Schritt 6: Weitere Wallets (optional)

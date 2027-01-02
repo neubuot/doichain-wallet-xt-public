@@ -25,7 +25,7 @@ try {
     Write-Host "        $pyVersion" -ForegroundColor Green
 } catch {
     Write-Host "  [FEHLER] Python nicht gefunden!" -ForegroundColor Red
-    Write-Host "  Bitte Python 3.10+ installieren: https://python.org" -ForegroundColor Red
+    Write-Host "  Bitte Python 3.14 (64 Bit) installieren: https://python.org" -ForegroundColor Red
     exit 1
 }
 
@@ -48,38 +48,16 @@ if (Test-Path "venv\Scripts\Activate.ps1") {
 Write-Host "  [3/5] Abhängigkeiten installieren..." -ForegroundColor Yellow
 # pip schreibt Hinweise auf stderr; unter $ErrorActionPreference="Stop"
 # wuerde eine stderr-Umleitung das als Fehler werten -> fuer pip lockern.
-# Ausserdem: pip.exe kann sich unter Windows nicht selbst ersetzen -> python -m pip.
 $ErrorActionPreference = "Continue"
-python -m pip install --upgrade pip --quiet --disable-pip-version-check
-$ErrorActionPreference = "Stop"
-
-# requirements.txt verwenden falls vorhanden
-if (Test-Path "requirements.txt") {
-    $ErrorActionPreference = "Continue"
-    python -m pip install -r requirements.txt --quiet --disable-pip-version-check
-    $ErrorActionPreference = "Stop"
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "  [FEHLER] pip install -r requirements.txt fehlgeschlagen!" -ForegroundColor Red
-        exit 1
-    }
-    Write-Host "        requirements.txt installiert" -ForegroundColor Green
-} else {
-    # Manuell installieren
-    pip install customtkinter Pillow qrcode -q
-    pip install ecdsa mnemonic pycryptodome -q
-    pip install web3 eth-account bip-utils -q
-    pip install requests pyyaml certifi -q
-    Write-Host "        Pakete manuell installiert" -ForegroundColor Green
-}
-
-$ErrorActionPreference = "Continue"
-python -m pip install pyinstaller --quiet --disable-pip-version-check
+# Genau die geprüften Versionen, mit Prüfsummen (siehe BUILD.md)
+python -m pip install --require-hashes --only-binary :all: -r requirements-lock.txt --quiet --disable-pip-version-check
 $ErrorActionPreference = "Stop"
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "  [FEHLER] PyInstaller-Installation fehlgeschlagen!" -ForegroundColor Red
+    Write-Host "  [FEHLER] Die Bibliotheken lassen sich nicht installieren." -ForegroundColor Red
+    Write-Host "  Gebraucht werden Python 3.14 (64 Bit) und eine Internetverbindung." -ForegroundColor Red
     exit 1
 }
-Write-Host "        PyInstaller bereit" -ForegroundColor Green
+Write-Host "        Bibliotheken bereit" -ForegroundColor Green
 
 # ── Schritt 4: Cache bereinigen ──
 Write-Host "  [4/5] Cache bereinigen..." -ForegroundColor Yellow
@@ -105,6 +83,10 @@ Write-Host "        Das kann 2-5 Minuten dauern..." -ForegroundColor Gray
 Write-Host ""
 
 python -m PyInstaller wallet_gui.spec --clean --noconfirm
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "  [FEHLER] Build fehlgeschlagen, siehe Meldungen oben." -ForegroundColor Red
+    exit 1
+}
 
 # ── Ergebnis ──
 Write-Host ""
@@ -142,8 +124,6 @@ if (Test-Path $exePath) {
     Write-Host "  ============================================" -ForegroundColor Red
     Write-Host ""
     Write-Host "  Häufige Probleme:" -ForegroundColor Yellow
-    Write-Host "  - Visual C++ Build Tools fehlen (für bip-utils)" -ForegroundColor Gray
-    Write-Host "    -> https://visualstudio.microsoft.com/visual-cpp-build-tools/" -ForegroundColor Gray
     Write-Host "  - Antivirus blockiert PyInstaller" -ForegroundColor Gray
     Write-Host "    -> Projektordner als Ausnahme hinzufügen" -ForegroundColor Gray
     Write-Host ""

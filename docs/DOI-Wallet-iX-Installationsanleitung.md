@@ -1,6 +1,6 @@
 # DOI-Wallet-iX – Installationsanleitung
 
-**Version 0.9.14 (Beta)**
+**Version 0.9.15 (Beta)**
 
 Schritt für Schritt für Einsteiger
 
@@ -21,6 +21,12 @@ empfangen und versenden:
 | USDT (Tether) | Ein Stablecoin, der an den US-Dollar gekoppelt ist |
 | ETH (Ethereum) | Die zweitgrößte Kryptowährung der Welt |
 | wDOI (Wrapped DOI) | DOI als Token auf der Ethereum-Blockchain |
+
+**Neu in v0.9.15:**
+
+- Strengere Prüfung vor jeder Sendung, Gebühr steht vorher fest
+- Kein doppeltes Senden, wenn die Verbindung abbricht
+- Guthaben wird nach dem Wiederherstellen von selbst vollständig gesucht
 
 **Neu in v0.9.14:**
 
@@ -144,12 +150,10 @@ zuverlässige Tron-Transaktionen empfehlen wir:
    am besten **ohne** Auszahlungs-Berechtigung und mit IP-Whitelist – und
    unter `xt_com:` eintragen.
 
-Alternativ können die Keys in den **Einstellungen** der App eingegeben oder
-über die Umgebungsvariablen `XT_API_KEY`, `XT_API_SECRET` und
-`TRONGRID_API_KEY` gesetzt werden.
+Alternativ können die Keys in den **Einstellungen** der App eingegeben werden.
 
-> Die `config.yaml` enthält Ihre Keys im Klartext – geben Sie diese Datei
-> niemals weiter.
+> Die `config.yaml` enthält Ihre Keys. Nur das XT.com-API-Secret ist
+> verschlüsselt. Geben Sie diese Datei niemals weiter.
 
 ---
 
@@ -176,7 +180,7 @@ Legen Sie ein tägliches Sendelimit in EUR fest (z. B. 100 EUR). Wenn eine
 Transaktion das Limit überschreitet, erscheint eine Warnung. Sie können
 trotzdem senden, müssen aber ausdrücklich bestätigen. Setzen Sie den Wert auf
 0, um das Limit zu deaktivieren. Seit v0.9.7 zählen nur erfolgreich gesendete
-Transaktionen gegen das Limit.
+Transaktionen gegen das Limit, auch solche ohne Bestätigung vom Netz.
 
 ### Bedenkzeit
 
@@ -187,9 +191,8 @@ die Bedenkzeit aus.
 
 ### Passwort-Prüfung beim Senden (seit v0.9.7)
 
-Jede Transaktion erfordert die Eingabe des Wallet-Passworts, das gegen die
-verschlüsselte Wallet-Datei geprüft wird. Die Prüfung dauert ein bis zwei
-Sekunden – das ist beabsichtigt und schützt vor Angriffen.
+Jede Transaktion erfordert die Eingabe des Wallet-Passworts. Es muss zum
+geöffneten Wallet gehören.
 
 ---
 

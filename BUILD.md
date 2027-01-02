@@ -5,10 +5,8 @@
 
 ## Voraussetzungen
 
-- **Python 3.10+** (https://python.org)
-- **Visual C++ Build Tools** (für bip-utils Kompilierung)
-  → https://visualstudio.microsoft.com/visual-cpp-build-tools/
-  → Bei der Installation "Desktop-Entwicklung mit C++" auswählen
+- **Python 3.14, 64 Bit** (https://python.org). Dafür gelten die Prüfsummen in
+  `requirements-lock.txt`. Aus dem Quelltext läuft das Wallet ab Python 3.11.
 
 
 ## EXE erstellen (Automatisch)
@@ -17,7 +15,9 @@
 .\build_exe.ps1
 ```
 
-Das Script installiert alle Abhängigkeiten und erstellt `dist\DOI-Wallet-iX.exe`.
+Das Script installiert genau die Versionen aus `requirements-lock.txt` und
+erstellt `dist\DOI-Wallet-iX.exe`. Für eine Veröffentlichung vorher den Ordner
+`venv` umbenennen, damit in einer frischen Umgebung gebaut wird.
 Für die Weitergabe die Datei mit Versionsnummer umbenennen
 (z. B. `DOI-Wallet-iX-0-9-8.exe`), damit Anwender alte und neue Builds
 unterscheiden können.
@@ -38,18 +38,38 @@ CA-Bundle noch vorhanden sind.
 
 ```powershell
 # 1. Abhängigkeiten
-pip install -r requirements.txt
-pip install pyinstaller
+python -m pip install --require-hashes --only-binary :all: -r requirements-lock.txt
 
 # 2. Cache bereinigen
 Get-ChildItem -Path . -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
 
 # 3. EXE bauen
-pyinstaller wallet_gui.spec --clean --noconfirm
+python -m PyInstaller wallet_gui.spec --clean --noconfirm
 
 # 4. Ergebnis
 .\dist\DOI-Wallet-iX.exe
 ```
+
+
+## Bibliotheken aktualisieren
+
+Vor jeder Veröffentlichung auf bekannte Schwachstellen prüfen und nur anheben, was
+nötig ist. Große Versionssprünge (web3, customtkinter) brauchen eigene Tests.
+
+```powershell
+pip install pip-tools pip-audit
+python -m pip_audit -r requirements-lock.txt --no-deps --disable-pip
+# einzelnes Paket anheben, das Ergebnis mit git diff ansehen
+python -m piptools compile --generate-hashes --allow-unsafe --strip-extras --no-annotate --no-header --upgrade-package certifi --output-file requirements-lock.txt requirements.txt
+```
+
+Der Befehl ersetzt die Kopfzeilen der Datei, und PyInstaller muss danach wieder
+enthalten sein. Dafür in `requirements.txt` vorübergehend das `#` vor
+`pyinstaller` entfernen.
+
+Bekannt und hingenommen: `ecdsa` (CVE-2024-23342). Der Angriff betrifft eine andere
+Kurve und braucht genaue Zeitmessungen an vielen Unterschriften. Eine Korrektur
+ist nicht geplant.
 
 
 ## Distribution (ZIP für IT-Muffel)
@@ -62,8 +82,11 @@ die ZIP-Datei.
 Der folgende Befehl kopiert nur EXE, Konfigurations-Vorlage und Handbücher in
 einen neuen, leeren Ordner und packt diesen. Vorher die Version anpassen:
 
+Vorher die drei PDF-Handbücher im Hauptordner aus den Dateien in `docs` neu erzeugen,
+sonst liegt dem Paket ein alter Stand bei.
+
 ```powershell
-$version = "0.9.14"
+$version = "0.9.15"
 $paket = Join-Path $env:TEMP "DOI-Wallet-iX-$(New-Guid)"
 New-Item -ItemType Directory "$paket\config" | Out-Null
 Copy-Item "dist\DOI-Wallet-iX.exe" $paket
@@ -92,9 +115,8 @@ dist/
 
 ## Häufige Probleme
 
-### "bip-utils" kompiliert nicht
-→ Visual C++ Build Tools installieren (s.o.)
-→ Alternativ: `pip install bip-utils --only-binary :all:`
+### Die Bibliotheken lassen sich nicht installieren
+→ Python 3.14 (64 Bit) verwenden, für andere Versionen fehlen die Prüfsummen
 
 ### Antivirus blockiert die EXE
 → False Positive – PyInstaller-EXEs werden oft fälschlicherweise markiert

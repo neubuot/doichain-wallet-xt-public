@@ -61,6 +61,9 @@ class ElectrumXClient:
         # Letzter per Notification empfangener Blockchain-Tip
         # (blockchain.headers.subscribe), siehe _call().
         self._cached_tip: Optional[dict] = None
+        # Antworten auf gebündelte Abfragen, siehe get_raw_transactions()
+        self._erwartet: set = set()
+        self._vorab: dict = {}
 
         # Server aus Netzwerk-Config oder Parameter
         if host and port:
@@ -391,15 +394,18 @@ class ElectrumXClient:
           - alles andere wird verworfen.
         """
         deadline = time.monotonic() + self.timeout
+        zeilenfrist = time.monotonic() + max(self.timeout, self.ZEILENFRIST)
 
         while True:
+            if request_id in self._vorab:
+                return self._vorab.pop(request_id)
             if time.monotonic() > deadline:
                 raise socket.timeout(
                     f"Timeout: keine Antwort mit id={request_id} "
                     f"innerhalb von {self.timeout}s"
                 )
 
-            line = self._recv_line()
+            line = self._recv_line(zeilenfrist)
             try:
                 message = json.loads(line.decode("utf-8"))
             except (json.JSONDecodeError, UnicodeDecodeError) as e:
@@ -414,6 +420,10 @@ class ElectrumXClient:
             if msg_id == request_id:
                 return message  # Unsere Antwort
 
+            if isinstance(msg_id, int) and msg_id in self._erwartet:
+                self._vorab[msg_id] = message
+                continue
+
             if msg_id is None:
                 # Notification (keine 'id'): Header-Notifications cachen,
                 # alles andere verwerfen.
@@ -426,7 +436,11 @@ class ElectrumXClient:
             # Fremde/veraltete 'id' (stale Antwort) – verwerfen und weiterlesen.
             continue
 
-    def _recv_line(self) -> bytes:
+    # Lange Antworten duerfen auf langsamen Leitungen dauern. Ohne Grenze koennte ein
+    # Server die Verbindung aber mit einzelnen Bytes beliebig lange festhalten.
+    ZEILENFRIST = 60
+
+    def _recv_line(self, frist: float) -> bytes:
         """
         Liest eine vollständige, mit '\\n' terminierte JSON-Zeile aus dem
         Socket. Restliche bereits empfangene Bytes werden gepuffert und beim
@@ -435,6 +449,7 @@ class ElectrumXClient:
 
         Der Puffer ist auf MAX_RECV_BUFFER begrenzt: Läuft er ohne Newline
         voll, wird die Verbindung zurückgesetzt und ConnectionError geworfen.
+        Nach frist (time.monotonic()) gilt die Verbindung als abgerissen.
         """
         while b"\n" not in self._recv_buffer:
             if len(self._recv_buffer) > self.MAX_RECV_BUFFER:
@@ -445,6 +460,8 @@ class ElectrumXClient:
                     f"Empfangspuffer-Limit überschritten "
                     f"({size} > {self.MAX_RECV_BUFFER} Bytes ohne Newline)"
                 )
+            if time.monotonic() > frist:
+                raise socket.timeout("Timeout: Antwort kommt zu langsam")
             chunk = self._ssl_socket.recv(65536)
             if not chunk:
                 raise ConnectionError("Verbindung geschlossen (recv 0 bytes)")
@@ -528,6 +545,45 @@ class ElectrumXClient:
         """Gibt die rohe Transaktion als Hex-String zurück."""
         return self._call("blockchain.transaction.get", [tx_hash, False])
 
+    def get_raw_transactions(self, tx_hashes: list) -> list:
+        """
+        Lädt mehrere Rohtransaktionen, ohne nach jeder auf die Antwort zu warten.
+
+        Returns:
+            Hex-Strings in der Reihenfolge von tx_hashes, None für jede
+            Transaktion, die der Server nicht liefert.
+        """
+        def abfragen(teil):
+            if not self._ssl_socket:
+                raise ConnectionError("Nicht verbunden")
+            ids = range(self._request_id + 1, self._request_id + 1 + len(teil))
+            self._request_id += len(teil)
+            self._erwartet = set(ids)
+            try:
+                self._ssl_socket.sendall("".join(
+                    json.dumps({"jsonrpc": "2.0", "id": i, "method": "blockchain.transaction.get",
+                                "params": [h, False]}) + "\n"
+                    for i, h in zip(ids, teil)).encode("utf-8"))
+                antworten = [self._recv_response(i) for i in ids]
+            finally:
+                self._erwartet, self._vorab = set(), {}
+            return [None if a.get("error") else a.get("result") for a in antworten]
+
+        ergebnis = []
+        with self._lock:
+            for i in range(0, len(tx_hashes), 20):  # Server begrenzen offene Abfragen
+                teil = tx_hashes[i:i + 20]
+                try:
+                    ergebnis += abfragen(teil)
+                except OSError as e:
+                    if not self._reconnect():
+                        raise ConnectionError(f"Verbindung verloren: {e}") from e
+                    try:
+                        ergebnis += abfragen(teil)
+                    except OSError as e2:
+                        raise ConnectionError(f"Verbindung verloren: {e2}") from e2
+        return ergebnis
+
     def broadcast_transaction(self, raw_tx_hex: str) -> str:
         """
         Sendet eine signierte Transaktion an das Netzwerk.
@@ -537,8 +593,22 @@ class ElectrumXClient:
 
         Raises:
             RuntimeError: Bei Ablehnung durch den Server.
+            ConnectionError: Keine eindeutige Antwort, die Transaktion kann
+                angekommen sein.
         """
-        return self._call("blockchain.transaction.broadcast", [raw_tx_hex])
+        methode = "blockchain.transaction.broadcast"
+        with self._lock:
+            try:
+                return self._call(methode, [raw_tx_hex], _retry=False)
+            except ConnectionError:
+                if not self._reconnect():
+                    raise
+            # Dieselbe Transaktion noch einmal. Eine Ablehnung beweist jetzt
+            # nicht mehr, dass der erste Versuch nicht ankam.
+            try:
+                return self._call(methode, [raw_tx_hex], _retry=False)
+            except RuntimeError as e:
+                raise ConnectionError(str(e)) from e
 
     def get_block_header(self, height: int) -> dict:
         """Gibt den Block-Header für eine bestimmte Höhe zurück."""

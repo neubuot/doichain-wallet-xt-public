@@ -161,6 +161,7 @@ class TestEthereum(unittest.TestCase):
         wallet._w3 = Web3(provider)
         with mock.patch.object(EthWallet, "is_connected", True):
             for send, amount in ((wallet.send_eth, 0.0123), (wallet.send_wdoi, 12.5)):
+                wallet._versendet.clear()  # jede Sendung fuer sich, sonst folgt Nonce 6
                 tx_id = send(target, amount)
                 self.assertEqual(tx_id, Web3.to_hex(Web3.keccak(hexstr=provider.raw)))
                 gemerkt = wallet._versendet[-1]
@@ -189,7 +190,9 @@ class TestExchange(unittest.TestCase):
         call = client.session.post.call_args
         body, headers = call.kwargs["data"], dict(call.kwargs["headers"])
         self.assertEqual(call.args[0], "https://sapi.xt.com/v4/order")
-        self.assertEqual(json.loads(body), {
+        gesendet = json.loads(body)
+        self.assertRegex(gesendet.pop("clientOrderId"), r"\A[A-Za-z0-9]{4,22}\Z")  # seit 0.9.15
+        self.assertEqual(gesendet, {
             "symbol": "doi_usdt", "side": "SELL", "type": "LIMIT", "timeInForce": "GTC",
             "bizType": "SPOT", "price": "0.00001", "quantity": "100.5"})
         signature = headers.pop("validate-signature")

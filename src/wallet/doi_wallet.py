@@ -29,20 +29,40 @@ v0.9.5-Robustheitsfixes:
 """
 
 import logging
+import threading
 import time
 from typing import Optional
 
 from .doichain_network import MAINNET
+from .fehler import VersandUnklar
 from .seed_manager import SeedManager
 from .electrumx_client import ElectrumXClient
-from .transaction import FEE_PER_BYTE, UTXO, build_transaction
+from .transaction import FEE_PER_BYTE, UTXO, NichtGenug, Transaction, build_transaction, lies_transaktion
 from .crypto_utils import (
+    address_to_script_pubkey,
+    bech32_decode_segwit,
+    pubkey_to_address,
     validate_address,
     satoshi_to_doi,
     doi_to_satoshi,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def empfaenger_gesperrt(addr: str, bech32_hrp: str = MAINNET["bech32_hrp"]) -> Optional[str]:
+    """
+    Meldung für gültige Adressen, an die nicht gesendet werden darf, sonst None.
+
+    Taproot (dc1p) ist auf der Doichain nicht aktiv. Ausgänge mit
+    Witness-Version 1 und höher darf deshalb jeder Miner ohne Signatur ausgeben.
+    """
+    version, _ = bech32_decode_segwit(bech32_hrp, (addr or "").strip())
+    if version:
+        return ("An diese Adressart (Taproot, dc1p und neuer) kann nicht gesendet werden. Sie ist "
+                "auf der Doichain noch nicht aktiv, der Betrag wäre dort nicht geschützt. "
+                "Bitte den Empfänger um eine Adresse, die mit N, M oder dc1q beginnt.")
+    return None
 
 
 class DoiWallet:
@@ -69,6 +89,16 @@ class DoiWallet:
     # erneut versucht wird, bevor sie als endgültig fehlgeschlagen gilt.
     DISCOVER_RETRY = 2
 
+    # Bestaetigungen, ab denen geschuerfte DOI ausgegeben werden duerfen
+    COINBASE_REIFE = 100
+
+    # So lange (Sekunden) gilt eine Sendung ohne Antwort als ungeklaert,
+    # solange der Server sie nicht kennt
+    UNGEKLAERT_SEK = 600
+
+    # Gebuehr in DOI, ab der die Oberflaeche ausdruecklich nachfragt
+    GEBUEHR_HOCH = 0.1
+
     def __init__(self, network: Optional[dict] = None):
         self.network = network or MAINNET
         self.seed_manager = SeedManager(self.network)
@@ -88,8 +118,19 @@ class DoiWallet:
         self._max_used: dict[int, Optional[int]] = {0: None, 1: None}  # je Kette
         self._watch: set[str] = set()                 # Adressen, die bei Saldo/UTXO/History abgefragt werden
         self._discovered: bool = False                # vollstaendige Discovery gelaufen
-        self._receive_floor = 0                       # in dieser Sitzung bereits ausgegebene Indizes
+        self._receive_floor = 0                       # hoechster ausgegebener Index + 1, bleibt gespeichert
         self._change_floor = 0
+        # v0.9.15
+        self._deep_scan_done = False                  # Tiefensuche einmal vollstaendig gelaufen
+        self._suche_offen = False                     # normale Suche abgebrochen, Saldo evtl. zu niedrig
+        self._nachsuche_lock = threading.Lock()
+        self._vorgaenger: dict[str, tuple] = {}       # tx_hash → geprueft durch lies_transaktion()
+        self._utxos_unvollstaendig = False
+        self._ungeklaert: dict[tuple, tuple] = {}     # (Empfaenger, Satoshi) → (Zeit, Ergebnis, Adressen)
+        self._zugesagt: set[tuple] = set()            # Vorschau hat "wird nur wiederholt" angezeigt
+        self._abgelehnt: dict[tuple, dict] = {}       # (Empfaenger, Satoshi) → {txid: Eingaenge}
+        self._gewarnt: dict[tuple, set] = {}          # davon in der letzten Vorschau genannt
+        self._beobachtet_bis = 0                      # Empfangsindex aus einer Datei vor 0.9.15
 
     # ========================================================
     # Wallet erstellen / wiederherstellen
@@ -138,6 +179,10 @@ class DoiWallet:
             "network": self.network.get("name", "doichain-mainnet"),
             "receive_index": self._receive_index,
             "change_index": self._change_index,
+            "receive_floor": self._receive_floor,
+            "change_floor": self._change_floor,
+            "beobachtet_bis": self._beobachtet_bis,
+            "deep_scan_done": self._deep_scan_done,
             "last_discover": self._last_discover_iso,
         }
 
@@ -160,12 +205,19 @@ class DoiWallet:
             )
             return
 
-        new_receive = max(self._receive_index, int(state.get("receive_index", 0)))
-        new_change = max(self._change_index, int(state.get("change_index", 0)))
+        self._receive_floor = max(self._receive_floor, int(state.get("receive_floor", 0)))
+        self._change_floor = max(self._change_floor, int(state.get("change_floor", 0)))
+        self._deep_scan_done = state.get("deep_scan_done") is True
+        # Aeltere Dateien trennen nicht, was ausgegeben und was nur abgeleitet ist.
+        # Solche Adressen beobachten, aber nicht als ausgegeben behandeln.
+        self._beobachtet_bis = max(self._beobachtet_bis, int(
+            state.get("beobachtet_bis", 0) if "receive_floor" in state else state.get("receive_index", 0)))
+        new_receive = max(self._receive_index, self._receive_floor, int(state.get("receive_index", 0)))
+        new_change = max(self._change_index, self._change_floor, int(state.get("change_index", 0)))
 
         # Alle Adressen bis zu den gespeicherten Indizes vorab ableiten,
         # damit Saldo-Aggregation auch ohne erneute Discovery vollständig ist.
-        for i in range(new_receive):
+        for i in range(max(new_receive, self._beobachtet_bis)):
             self._register_keypair(i, change=0)
         for i in range(new_change):
             self._register_keypair(i, change=1)
@@ -186,13 +238,33 @@ class DoiWallet:
         self._watch.add(keypair["address"])
         return keypair["address"]
 
+    def empfangsadresse(self) -> tuple[str, int]:
+        """
+        Zuletzt ausgegebene, noch unbenutzte Empfangsadresse und ihr Index.
+        Ist sie benutzt oder gab es noch keine, wird eine neue ausgegeben.
+        """
+        index = self._receive_floor - 1
+        if index < 0 and not self._discovered:
+            index = 0  # vor der Suche ist der naechste freie Index unbekannt
+        if index >= 0:
+            adresse = self.seed_manager.get_receive_address(index)
+            if not self._known_addresses.get(adresse, {}).get("used"):
+                return adresse, index
+        adresse = self.get_new_receive_address()
+        return adresse, self._known_addresses[adresse]["index"]
+
     def get_new_change_address(self) -> str:
         """Gibt eine neue Wechselgeld-Adresse zurück."""
-        keypair = self._register_keypair(self._change_index, change=1)
-        self._change_index += 1
-        self._change_floor = max(self._change_floor, self._change_index)
-        self._watch.add(keypair["address"])
+        keypair = self.seed_manager.get_keypair(index=self._change_index, change=1)
+        self._wechselgeld_vergeben(keypair)
         return keypair["address"]
+
+    def _wechselgeld_vergeben(self, keypair: dict):
+        """Registriert eine Wechselgeld-Adresse und gibt sie nicht noch einmal aus."""
+        self._known_addresses[keypair["address"]] = keypair
+        self._change_floor = max(self._change_floor, keypair["index"] + 1)
+        self._change_index = max(self._change_index, self._change_floor)
+        self._watch.add(keypair["address"])
 
     def get_all_addresses(self) -> list[str]:
         """Gibt alle bekannten Adressen zurück."""
@@ -224,6 +296,7 @@ class DoiWallet:
             try:
                 self.discover_addresses()
             except Exception as e:
+                self._suche_offen = not self._discovered
                 logger.warning("Discovery beim Connect fehlgeschlagen: %s", e)
         return connected
 
@@ -314,6 +387,9 @@ class DoiWallet:
             gl = self.GAP_LIMIT
         t0 = time.monotonic()
         diag = {"gap_limit": gl, "receive": {}, "change": {}}
+        # Ableiten kostet rund 30 ms, bekannte Schluessel nicht noch einmal rechnen
+        bekannt = {(kp.get("change"), kp.get("index")): kp
+                   for kp in list(self._known_addresses.values())}
 
         for change_flag, name in ((0, "receive"), (1, "change")):
             gap = 0
@@ -334,7 +410,8 @@ class DoiWallet:
 
             # <= : der gespeicherte "naechste" Index kann bereits benutzt sein
             while gap < gl or index <= min_scan:
-                keypair = self.seed_manager.get_keypair(index=index, change=change_flag)
+                keypair = (bekannt.get((change_flag, index))
+                           or self.seed_manager.get_keypair(index=index, change=change_flag))
                 addr = keypair["address"]
                 if addr not in self._known_addresses:
                     self._known_addresses[addr] = keypair
@@ -383,8 +460,8 @@ class DoiWallet:
                 # v0.9.9: naechster freier Index = letzter benutzter + 1. Alle
                 # Indizes darueber wurden soeben als leer verifiziert (min_scan
                 # plus Gap), ein aufgeblaehter Index aus alten State-Dateien darf
-                # deshalb zurueckgesetzt werden. In dieser Sitzung bereits
-                # ausgegebene Adressen (Floor) werden nicht erneut vergeben.
+                # deshalb zurueckgesetzt werden. Bereits ausgegebene Adressen
+                # (Floor) werden nicht erneut vergeben.
                 target = (max_used + 1) if max_used is not None else 0
                 if change_flag == 0:
                     self._receive_index = max(target, self._receive_floor)
@@ -399,8 +476,11 @@ class DoiWallet:
 
         # Abgebrochene Suche: Tiefensuche beim naechsten Mal nachholen
         if diag["receive"]["completed"] and diag["change"]["completed"]:
-            self._deep_scan_pending = False
             self._discovered = True
+            if gl >= self.DEEP_GAP_LIMIT:
+                self._deep_scan_pending = False
+                self._deep_scan_done = True
+        self._suche_offen = not self._discovered
         self._rebuild_watch()
         diag["known_addresses_total"] = len(self._known_addresses)
         diag["watched_addresses"] = len(self._watch)
@@ -409,12 +489,42 @@ class DoiWallet:
         logger.info("Discovery fertig: %s", diag)
         return diag
 
+    @property
+    def nachsuche_noetig(self) -> bool:
+        """Ist die normale Suche unvollstaendig oder steht die Tiefensuche noch aus?"""
+        return not (self._discovered and self._deep_scan_done)
+
+    def nachsuche(self) -> bool:
+        """
+        Holt eine abgebrochene Suche und die einmalige Tiefensuche nach.
+        Blockiert, gehoert in den Hintergrund nach der ersten Saldoanzeige.
+
+        Returns:
+            True, wenn danach bisher unbekannte benutzte Adressen da sind.
+        """
+        def benutzte():
+            return {a for a, kp in list(self._known_addresses.items()) if kp.get("used")}
+
+        if not self._nachsuche_lock.acquire(blocking=False):
+            return False  # laeuft schon
+        vorher = benutzte()
+        try:
+            if not self._discovered:
+                self.discover_addresses()
+            if self._discovered and not self._deep_scan_done:
+                self.discover_addresses(gap_limit=self.DEEP_GAP_LIMIT)
+        except (ConnectionError, RuntimeError) as e:
+            logger.warning("Nachsuche abgebrochen: %s", e)
+        finally:
+            self._nachsuche_lock.release()
+        return bool(benutzte() - vorher)
+
     def _rebuild_watch(self):
         """
         v0.9.9: Legt fest, welche bekannten Adressen bei Saldo-, UTXO- und
         History-Abfragen beruecksichtigt werden: alle mit Historie, alle im
-        normalen Fenster (bis letzter benutzter Index plus GAP_LIMIT) und die
-        zuletzt ausgegebenen. Reine Scan-Adressen der Tiefensuche ohne
+        normalen Fenster (bis letzter benutzter Index plus GAP_LIMIT) und alle
+        ausgegebenen. Reine Scan-Adressen der Tiefensuche ohne
         Historie werden nicht bei jedem Refresh erneut abgefragt.
         """
         watch = set()
@@ -422,7 +532,9 @@ class DoiWallet:
             chain = int(kp.get("change", 0))
             idx = int(kp.get("index", 0))
             mu = self._max_used.get(chain)
-            window_end = (mu if mu is not None else -1) + self.GAP_LIMIT
+            window_end = max((mu if mu is not None else -1) + self.GAP_LIMIT,
+                             (self._change_floor if chain else
+                              max(self._receive_floor, self._beobachtet_bis)) - 1)
             if kp.get("used") or idx <= window_end:
                 watch.add(addr)
         # In dieser Sitzung ausgegebene Adressen bleiben beobachtet
@@ -488,6 +600,8 @@ class DoiWallet:
                 continue
             total_confirmed += bal.get("confirmed", 0)
             total_unconfirmed += bal.get("unconfirmed", 0)
+            if bal.get("confirmed") or bal.get("unconfirmed"):
+                self._known_addresses[address]["used"] = True
 
         total = total_confirmed + total_unconfirmed
         return {
@@ -499,8 +613,9 @@ class DoiWallet:
             "total_doi": satoshi_to_doi(total),
             "stale_addresses": stale_addresses,
             "unknown_addresses": unknown_addresses,
-            # True nur, wenn jede Adresse frisch beantwortet wurde
-            "complete": not stale_addresses,
+            # True nur, wenn jede Adresse frisch beantwortet wurde und die
+            # Adresssuche nicht abgebrochen ist (siehe nachsuche)
+            "complete": not stale_addresses and not self._suche_offen,
         }
 
     def get_address_balance(self, address: str) -> dict:
@@ -564,6 +679,7 @@ class DoiWallet:
         """Gibt alle UTXOs des Wallets zurück."""
         self._ensure_connected()
         all_utxos = []
+        self._utxos_unvollstaendig = False
 
         for address in self._active_addresses():
             if force_refresh or address not in self._utxo_cache:
@@ -571,9 +687,12 @@ class DoiWallet:
                     self._utxo_cache[address] = self.electrum.get_utxos(address)
                 except (ConnectionError, RuntimeError) as e:
                     logger.warning("UTXO-Abfrage für %s fehlgeschlagen: %s", address, e)
+                    self._utxos_unvollstaendig = True
                     continue
 
             for raw in self._utxo_cache.get(address, []):
+                if raw["value"] == 0:
+                    continue  # wertlos, darf den Versand aber nicht stoeren
                 all_utxos.append(UTXO(
                     tx_hash=raw["tx_hash"],
                     tx_pos=raw["tx_pos"],
@@ -603,7 +722,7 @@ class DoiWallet:
             try:
                 self._balance_cache[addr] = self.electrum.get_balance(addr)
                 self._utxo_cache[addr] = self.electrum.get_utxos(addr)
-            except (ConnectionError, RuntimeError) as e:
+            except Exception as e:  # darf eine gelungene Sendung nie als Fehler erscheinen lassen
                 logger.warning(
                     "Cache-Refresh für %s fehlgeschlagen (nicht kritisch): %s",
                     addr, e,
@@ -613,29 +732,21 @@ class DoiWallet:
     # Senden
     # ========================================================
 
-    def send(
-        self,
-        recipient: str,
-        amount_doi: float,
-        fee_per_byte: int = FEE_PER_BYTE,
-        dry_run: bool = False,
-    ) -> dict:
-        """Sendet DOI an eine Empfängeradresse."""
-        self._ensure_connected()
-
+    def _pruefe_auftrag(self, recipient: str, amount_doi: float) -> int:
+        """Prüft Empfänger und Betrag, liefert den Betrag in Satoshis."""
         # Adresse validieren (Legacy P2PKH, P2SH und SegWit Bech32).
         # WICHTIG: expected_version auf die Doichain-Versionen einschränken,
         # damit Bitcoin-/Fremd-Chain-Adressen abgelehnt werden (sonst wären
         # die Coins unwiederbringlich verloren).
         allowed_versions = (self.network["pubkey_hash"], self.network["script_hash"])
-        if not validate_address(
-            recipient,
-            expected_version=allowed_versions,
-            bech32_hrp=self.network.get("bech32_hrp", "dc"),
-        ):
+        hrp = self.network.get("bech32_hrp", "dc")
+        if not validate_address(recipient, expected_version=allowed_versions, bech32_hrp=hrp):
             raise ValueError(
                 f"Ungültige oder netzwerkfremde Empfängeradresse: {recipient}"
             )
+        gesperrt = empfaenger_gesperrt(recipient, hrp)
+        if gesperrt:
+            raise ValueError(gesperrt)
 
         # Betrag umrechnen
         amount_sat = doi_to_satoshi(amount_doi)
@@ -647,89 +758,286 @@ class DoiWallet:
                 f"Betrag unter Dust-Threshold: {amount_doi} DOI "
                 f"(Minimum: {satoshi_to_doi(self.network['dust_threshold'])} DOI)"
             )
+        return amount_sat
 
+    def _selbst_gesendet(self, eingaenge: list) -> bool:
+        """Sind alle Eingänge einer Transaktion mit eigenen Schlüsseln signiert (P2PKH)?"""
+        for _, script in eingaenge:
+            # <Länge> Signatur <33> öffentlicher Schlüssel
+            if len(script) < 35 or script[0] + 35 != len(script) or script[-34] != 33:
+                return False
+            if pubkey_to_address(script[-33:], self.network["pubkey_hash"]) not in self._known_addresses:
+                return False
+        return True
+
+    def _unbrauchbare(self, utxos: list[UTXO]) -> list[UTXO]:
+        """
+        Prüft Eingänge anhand ihrer Vorgänger-Transaktion, statt dem Server zu
+        glauben: Die Signatur deckt den Betrag nicht ab, ein zu klein gemeldeter
+        Eingang ginge sonst als Gebühr verloren.
+
+        Returns:
+            Eingänge, die (noch) nicht ausgegeben werden dürfen: Namen,
+            unreife geschürfte DOI, fremde unbestätigte und nicht prüfbare.
+
+        Raises:
+            ValueError: Wenn der Server falsche Angaben macht.
+        """
+        # Über den Hash geprüfte Transaktionen ändern sich nie, sie bleiben gemerkt
+        fehlt = list({u.tx_hash for u in utxos} - self._vorgaenger.keys())
+        if fehlt:
+            for tx_hash, roh in zip(fehlt, self.electrum.get_raw_transactions(fehlt)):
+                if roh is not None:
+                    self._vorgaenger[tx_hash] = lies_transaktion(roh, tx_hash)
+
+        tip = None
+        unbrauchbar = []
+        for u in utxos:
+            if u.tx_hash not in self._vorgaenger:
+                logger.warning("Vorgänger-Transaktion %s nicht abrufbar", u.tx_hash)
+                unbrauchbar.append(u)
+                continue
+            eingaenge, ausgaenge = self._vorgaenger[u.tx_hash]
+            if u.tx_pos >= len(ausgaenge) or ausgaenge[u.tx_pos][0] != u.value:
+                raise ValueError("Der DOI-Server meldet einen falschen Betrag für einen Eingang. "
+                                 "Es wurde nichts gesendet.")
+            if ausgaenge[u.tx_pos][1] != address_to_script_pubkey(u.address):
+                unbrauchbar.append(u)  # Name auf der Adresse oder fremdes Skript
+            elif eingaenge[0][0] == b"\x00" * 32 + b"\xff" * 4:  # Coinbase
+                if tip is None:
+                    tip = (self.electrum.get_tip() or {}).get("height", 0)
+                if u.height <= 0 or tip - u.height + 1 < self.COINBASE_REIFE:
+                    unbrauchbar.append(u)
+            elif u.height <= 0 and not self._selbst_gesendet(eingaenge):
+                unbrauchbar.append(u)
+        return unbrauchbar
+
+    def _plane(self, recipient: str, amount_sat: int, change_address: str,
+               fee_per_byte: int) -> Transaction:
+        """
+        Stellt die Transaktion aus geprüften Eingängen zusammen, noch ohne
+        Signatur. Verändert nichts und sendet nichts.
+        """
         # Frische UTXOs laden
         utxos = self.get_utxos(force_refresh=True)
-        if not utxos:
-            raise ValueError("Keine UTXOs verfügbar. Wallet-Guthaben: 0 DOI")
+        unvollstaendig = self._utxos_unvollstaendig
+        ausgelassen = 0
+        try:
+            if not utxos:
+                raise NichtGenug("Keine UTXOs verfügbar. Wallet-Guthaben: 0 DOI")
+            while True:
+                tx = build_transaction(
+                    utxos=utxos,
+                    recipient=recipient,
+                    amount_satoshi=amount_sat,
+                    change_address=change_address,
+                    keypairs={u.address: self._known_addresses[u.address]["private_key"] for u in utxos},
+                    fee_per_byte=fee_per_byte,
+                    dust_threshold=self.network["dust_threshold"],
+                    signieren=False,
+                )
+                # Normal genügt die Auswahl. Ist etwas dabei, das nicht geht,
+                # dann gleich alle prüfen statt einen nach dem anderen.
+                gewaehlt = utxos if ausgelassen else [i.utxo for i in tx.inputs]
+                unbrauchbar = self._unbrauchbare(gewaehlt)
+                if not unbrauchbar:
+                    return tx
+                ausgelassen += sum(u.value for u in unbrauchbar)
+                utxos = [u for u in utxos if u not in unbrauchbar]
+        except NichtGenug as e:
+            if unvollstaendig:
+                raise ConnectionError("Netzwerkfehler: Nicht alle Adressen konnten abgefragt werden. "
+                                      "Es wurde nichts gesendet.") from e
+            if ausgelassen:
+                raise ValueError(
+                    f"{e}. Weitere {satoshi_to_doi(ausgelassen)} DOI sind gerade nicht verwendbar "
+                    "(unbestätigter Eingang, frisch geschürft, Name oder nicht prüfbar)") from e
+            raise
 
-        # Keypairs für UTXO-Adressen sammeln
-        keypairs = {}
-        for utxo in utxos:
-            if utxo.address in self._known_addresses:
-                keypairs[utxo.address] = self._known_addresses[utxo.address]["private_key"]
+    def _ungeklaerte_sendung(self, recipient: str, amount_sat: int) -> tuple[Optional[tuple], bool]:
+        """
+        Sucht eine gleiche Sendung, auf die keine Antwort kam.
 
-        # Wechselgeld-Adresse (wird sofort in _known_addresses registriert)
-        change_address = self.get_new_change_address()
+        Returns:
+            (Eintrag, angekommen) oder (None, False). Ist sie nach
+            UNGEKLAERT_SEK nicht angekommen, darf genau sie wiederholt werden.
 
-        # Transaktion erstellen
-        tx = build_transaction(
-            utxos=utxos,
-            recipient=recipient,
-            amount_satoshi=amount_sat,
-            change_address=change_address,
-            keypairs=keypairs,
-            fee_per_byte=fee_per_byte,
-            dust_threshold=self.network["dust_threshold"],
-        )
+        Raises:
+            VersandUnklar: Solange offen ist, ob sie noch ankommt.
+        """
+        eintrag = self._ungeklaert.get((recipient, amount_sat))
+        if not eintrag:
+            return None, False
+        zeit, result, _ = eintrag
+        try:
+            if self.electrum.get_transaction(result["txid"], False):
+                return eintrag, True
+        except RuntimeError as e:
+            # Nur "kenne ich nicht" zaehlt, nicht "ueberlastet" oder ein anderer Fehler
+            if "'code': -5" not in str(e) and "no such" not in str(e).lower():
+                raise VersandUnklar(result["txid"], "DOI", f"Der Server gibt keine Auskunft: {e}") from e
+        if time.time() - zeit < self.UNGEKLAERT_SEK:
+            raise VersandUnklar(result["txid"], "DOI", "Der Server kennt die Sendung noch nicht")
+        return eintrag, False
 
-        result = {
-            "recipient": recipient,
-            "amount_doi": amount_doi,
-            "amount_sat": amount_sat,
-            "fee_sat": tx.fee,
-            "fee_doi": satoshi_to_doi(tx.fee),
-            "size_bytes": tx.size,
-            "inputs": len(tx.inputs),
-            "outputs": len(tx.outputs),
-            "change_address": change_address,
-            "hex": tx.serialize_hex(),
+    def _abgelehnte_ohne_gemeinsamen_eingang(self, auftrag: tuple, gewaehlt: set) -> set:
+        """Als abgelehnt gemeldete Sendungen, die neben dieser gelten könnten, falls der Server log."""
+        return {txid for txid, eingaenge in self._abgelehnt.get(auftrag, {}).items() if not eingaenge & gewaehlt}
+
+    def versand_vorbereiten(self, recipient: str, amount_doi: float,
+                            fee_per_byte: int = FEE_PER_BYTE) -> dict:
+        """
+        Prüft eine Sendung und rechnet die Gebühr aus. Signiert und sendet
+        nichts und verbraucht keine Wechselgeld-Adresse.
+        """
+        self._ensure_connected()
+        amount_sat = self._pruefe_auftrag(recipient, amount_doi)
+        hinweise, auftrag = [], (recipient, amount_sat)
+        alt, angekommen = self._ungeklaerte_sendung(recipient, amount_sat)
+        self._zugesagt.discard(auftrag)
+        if alt and not angekommen:
+            self._zugesagt.add(auftrag)
+            fee = alt[1]["fee_sat"]
+            eingaenge = {eingang for eingang, _ in lies_transaktion(alt[1]["hex"], alt[1]["txid"])[0]}
+        else:
+            tx = self._plane(recipient, amount_sat,
+                             self.seed_manager.get_change_address(self._change_index), fee_per_byte)
+            fee = tx.fee
+            if alt:
+                hinweise.append(f"Dieselbe Sendung ist schon angekommen ({alt[1]['txid']}). "
+                                "Das hier wäre eine zweite Zahlung.")
+            eingaenge = {i.utxo.outpoint for i in tx.inputs}
+            if any(i.utxo.height <= 0 for i in tx.inputs):
+                hinweise.append("Ein Teil stammt aus eigenem, noch unbestätigtem Wechselgeld.")
+        # Ohne gemeinsamen Eingang könnten beide gelten, falls der Server gelogen hat
+        gewarnt = self._gewarnt[auftrag] = self._abgelehnte_ohne_gemeinsamen_eingang(auftrag, eingaenge)
+        if alt and not angekommen:
+            hinweise.append("Die vorige Übertragung dieser Sendung ist nicht angekommen. Genau sie wird "
+                            + ("wiederholt." if gewarnt else "wiederholt, doppelt gezahlt wird nicht."))
+        hinweise += [f"Eine frühere, als abgelehnt gemeldete Sendung ({txid}) kann doch "
+                     "angekommen sein. Bitte erst im Explorer nachsehen." for txid in sorted(gewarnt)]
+        return {
+            "gebuehr": satoshi_to_doi(fee),
+            "waehrung": "DOI",
+            "geschaetzt": False,
+            "hoch": fee > min(doi_to_satoshi(self.GEBUEHR_HOCH), amount_sat),
+            "hinweise": hinweise,
+            **({"wiederholt": alt[1]["txid"]} if alt and not angekommen else {}),
         }
 
-        if dry_run:
-            result["status"] = "dry_run"
-            result["message"] = "Transaktion erstellt aber NICHT gesendet"
-            return result
+    def send(
+        self,
+        recipient: str,
+        amount_doi: float,
+        fee_per_byte: int = FEE_PER_BYTE,
+        dry_run: bool = False,
+        max_gebuehr: Optional[float] = None,
+    ) -> dict:
+        """
+        Sendet DOI an eine Empfängeradresse.
+
+        Raises:
+            ValueError, ConnectionError: Es wurde nichts gesendet.
+            VersandUnklar: Übertragen, aber ohne eindeutige Antwort.
+        """
+        self._ensure_connected()
+        amount_sat = self._pruefe_auftrag(recipient, amount_doi)
+
+        auftrag = (recipient, amount_sat)
+        alt, angekommen = (None, False) if dry_run else self._ungeklaerte_sendung(recipient, amount_sat)
+        if angekommen and auftrag in self._zugesagt:
+            raise ValueError(f"Die Sendung ist inzwischen angekommen ({alt[1]['txid']}). "
+                             "Es wurde nichts Neues gesendet.")
+        wiederholen = alt is not None and not angekommen
+        if wiederholen:
+            # Dieselben signierten Bytes: So kann nie doppelt gezahlt werden
+            _, result, affected = alt
+            fee = result["fee_sat"]
+        else:
+            # Wechselgeld-Adresse erst vergeben, wenn wirklich signiert wird
+            wechselgeld = self.seed_manager.get_keypair(index=self._change_index, change=1)
+            change_address = wechselgeld["address"]
+            tx = self._plane(recipient, amount_sat, change_address, fee_per_byte)
+            fee = tx.fee
+            if not dry_run and (self._abgelehnte_ohne_gemeinsamen_eingang(
+                    auftrag, {i.utxo.outpoint for i in tx.inputs}) - self._gewarnt.get(auftrag, set())):
+                raise ValueError("Die Eingänge haben sich seit der Prüfung geändert. "
+                                 "Es wurde nichts gesendet. Bitte die Sendung neu prüfen.")
+        if max_gebuehr is not None and fee > doi_to_satoshi(max_gebuehr):
+            raise ValueError(f"Die Gebühr ist gestiegen: {satoshi_to_doi(fee)} DOI statt "
+                             f"höchstens {max_gebuehr} DOI. Es wurde nichts gesendet.")
+
+        if not wiederholen:
+            tx.sign()
+            affected = {i.utxo.address for i in tx.inputs} | {change_address}
+            result = {
+                "recipient": recipient,
+                "amount_doi": amount_doi,
+                "amount_sat": amount_sat,
+                "fee_sat": tx.fee,
+                "fee_doi": satoshi_to_doi(tx.fee),
+                "size_bytes": tx.size,
+                "inputs": len(tx.inputs),
+                "outputs": len(tx.outputs),
+                "change_address": change_address,
+                "hex": tx.serialize_hex(),
+                "txid": tx.txid,
+            }
+
+            if dry_run:
+                result["status"] = "dry_run"
+                result["message"] = "Transaktion erstellt aber NICHT gesendet"
+                return result
+            self._ensure_connected()
+            self._wechselgeld_vergeben(wechselgeld)
 
         # Broadcast
+        txid = result["txid"]
+        unklar = None
         try:
-            txid = self.electrum.broadcast_transaction(tx.serialize_hex())
-            result["txid"] = txid
-            result["status"] = "broadcast"
-            result["message"] = f"Transaktion gesendet: {txid}"
-        except ConnectionError as e:
-            raise ConnectionError(
-                f"Verbindung beim Senden verloren. Die Transaktion {tx.txid} kann "
-                f"trotzdem angekommen sein. Bitte erst die Transaktionsliste prüfen, "
-                f"nicht erneut senden."
-            ) from e
-        except RuntimeError as e:
+            antwort = self.electrum.broadcast_transaction(result["hex"])
+            if antwort != txid:
+                unklar = f"Unerwartete Antwort des Servers: {str(antwort)[:100]}"
+        except Exception as e:
             # Nach einem Abbruch sendet der Client dieselbe Transaktion erneut.
             # "Bereits bekannt" heisst dann: der erste Versuch kam an.
             text = str(e).lower()
-            if any(s in text for s in ("txn-already", "already in mempool",
+            if any(s in text for s in ("txn-already", "already known", "already in mempool",
                                        "already in block chain", "already in utxo")):
-                result["txid"] = tx.txid
-                result["status"] = "broadcast"
-                result["message"] = f"Transaktion gesendet: {tx.txid}"
-            else:
+                pass
+            elif isinstance(e, RuntimeError) and not any(
+                    s in text for s in ("'code': -102", "'code': -32603")):
+                # Echte Ablehnung (nicht: Server ueberlastet oder interner Fehler)
+                self._ungeklaert.pop(auftrag, None)
+                self._abgelehnt.setdefault(auftrag, {})[txid] = {
+                    eingang for eingang, _ in lies_transaktion(result["hex"], txid)[0]}
                 result["status"] = "error"
                 result["message"] = f"Broadcast fehlgeschlagen: {e}"
                 return result
+            else:
+                unklar = str(e) or type(e).__name__
+        if unklar is not None:
+            logger.warning("DOI-Sendung %s ohne eindeutige Antwort: %s", txid, unklar)
+            self._ungeklaert[auftrag] = (time.time(), result, affected)
+            self._invalidate_caches_for(affected)
+            raise VersandUnklar(txid, "DOI", unklar)
+        self._ungeklaert.pop(auftrag, None)
+        self._abgelehnt.pop(auftrag, None)
+        self._gewarnt.pop(auftrag, None)
+        self._zugesagt.discard(auftrag)
+        result["status"] = "broadcast"
+        result["message"] = f"Transaktion gesendet: {txid}"
 
         # ──────────────────────────────────────────
         # Nach erfolgreichem Broadcast:
         # 1) Stale Caches für verbrauchte UTXO-Adressen + neue Change-Adresse
         #    invalidieren, damit die nächste Saldo-Anzeige stimmt.
         # 2) Nur die betroffenen Adressen gezielt neu abfragen. Die neue
-        #    Change-Adresse ist bereits via get_new_change_address() in
-        #    _known_addresses registriert – ein voller GAP_LIMIT-Scan
-        #    (discover_addresses, viele Netzwerk-Roundtrips) ist hier
-        #    unnötig und bleibt expliziten Aufrufen bzw. connect()
-        #    vorbehalten.
+        #    Change-Adresse ist bereits in _known_addresses registriert –
+        #    ein voller GAP_LIMIT-Scan (discover_addresses, viele
+        #    Netzwerk-Roundtrips) ist hier unnötig und bleibt expliziten
+        #    Aufrufen bzw. connect() vorbehalten.
         # ──────────────────────────────────────────
-        spent_addresses = {u.address for u in utxos}
-        affected = spent_addresses | {change_address}
         self._invalidate_caches_for(affected)
         self._refresh_addresses(affected)
 
@@ -758,6 +1066,8 @@ class DoiWallet:
                     break
                 continue
 
+            if history:
+                self._known_addresses[address]["used"] = True
             for entry in history:
                 tx_hash = entry["tx_hash"]
                 if tx_hash not in all_txs:

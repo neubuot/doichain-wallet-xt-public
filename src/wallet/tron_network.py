@@ -12,11 +12,15 @@ Verwendet die TronGrid HTTP API (keine zusätzlichen Dependencies nötig).
 
 import json
 import logging
+import threading
 import time
+from collections import deque
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
+from urllib3.exceptions import NewConnectionError
 
+from .fehler import VersandUnklar
 from .tron_crypto import (
     tron_address_to_hex,
     hex_to_tron_address,
@@ -66,6 +70,30 @@ TRON_NILE_TESTNET = {
     "sun_per_trx": 1_000_000,
     "default_fee_limit": 100_000_000,
 }
+
+# TronGrid setzt 60 Sekunden. Laenger darf eine Sendung nicht ausfuehrbar bleiben.
+ABLAUF_MAX_MS = 10 * 60 * 1000
+
+# Ablehnungen des Knotens, bei denen die Transaktion sicher nicht weitergereicht wurde
+ABGELEHNT = {
+    "SIGERROR", "CONTRACT_VALIDATE_ERROR", "CONTRACT_EXE_ERROR", "BANDWITH_ERROR", "TAPOS_ERROR",
+    "TOO_BIG_TRANSACTION_ERROR", "TRANSACTION_EXPIRATION_ERROR", "SERVER_BUSY", "NO_CONNECTION",
+    "BLOCK_UNSOLIDIFIED",
+}
+
+
+def nicht_uebertragen(e: Optional[BaseException]) -> bool:
+    """
+    True, wenn die Anfrage den Server sicher nicht erreicht hat oder abgewiesen wurde
+    (keine Verbindung, HTTP 4xx). Gilt fuer Tron und Ethereum.
+    """
+    if isinstance(e, requests.exceptions.ConnectTimeout):
+        return True
+    if isinstance(e, requests.exceptions.HTTPError):
+        status = e.response.status_code if e.response is not None else 0
+        return 400 <= status < 500 and status != 408
+    return (isinstance(e, requests.exceptions.ConnectionError) and bool(e.args)
+            and isinstance(getattr(e.args[0], "reason", None), NewConnectionError))
 
 
 # ──────────────────────────────────────────────
@@ -129,17 +157,18 @@ def _pb_parse_fields(buf: bytes) -> List[Tuple[int, int, Any]]:
     return fields
 
 
-def _pb_get_fields(fields: List[Tuple[int, int, Any]], field_no: int) -> List[Any]:
-    """Gibt alle Werte eines Feldes (repeated) zurück."""
-    return [value for fn, _, value in fields if fn == field_no]
+def _pb_feld(field_no: int, value) -> bytes:
+    """Kodiert ein Protobuf-Feld (int als Varint, bytes mit Laenge)."""
+    def varint(n: int) -> bytes:
+        out = bytearray()
+        while n > 127:
+            out.append(n & 127 | 128)
+            n >>= 7
+        return bytes(out + bytes([n]))
 
-
-def _pb_get_field(fields: List[Tuple[int, int, Any]], field_no: int, default=None) -> Any:
-    """Gibt den ersten Wert eines Feldes zurück (oder default)."""
-    for fn, _, value in fields:
-        if fn == field_no:
-            return value
-    return default
+    if isinstance(value, int):
+        return varint(field_no << 3) + varint(value)
+    return varint(field_no << 3 | 2) + varint(len(value)) + value
 
 
 # ──────────────────────────────────────────────
@@ -187,6 +216,21 @@ class TronClient:
     # derselben TX kann nicht doppelt ausgeführt werden.
     _RETRY_DELAYS = (1.0, 2.0, 4.0)
 
+    # Ohne API-Key sperrt TronGrid die Adresse nach drei Abfragen je Sekunde fuer
+    # mehrere Sekunden. Kurz warten geht schneller. Gilt fuer alle Wallets zusammen.
+    _ohne_key = deque(maxlen=3)
+    _ohne_key_lock = threading.Lock()
+
+    def _takt(self):
+        if self.api_key:
+            return
+        with self._ohne_key_lock:
+            if len(self._ohne_key) == 3:
+                warten = self._ohne_key[0] + 1.1 - time.monotonic()
+                if warten > 0:
+                    time.sleep(warten)
+            self._ohne_key.append(time.monotonic())
+
     def _request(self, method: str, endpoint: str, *, params: dict = None,
                  data: dict = None, timeout: int = 15) -> dict:
         """
@@ -206,6 +250,7 @@ class TronClient:
                     f"({attempt}/{len(self._RETRY_DELAYS)})"
                 )
                 time.sleep(delay)
+            self._takt()
             try:
                 if method == "GET":
                     resp = self._session.get(url, params=params, timeout=timeout)
@@ -250,6 +295,11 @@ class TronClient:
         if data:
             return data.get("block_header", {}).get("raw_data", {}).get("number")
         return None
+
+    def get_block_time(self) -> int:
+        """Zeit des neuesten Blocks in Millisekunden (0, wenn nicht feststellbar)."""
+        data = self._post("/wallet/getnowblock")
+        return data.get("block_header", {}).get("raw_data", {}).get("timestamp", 0)
 
     def get_chain_parameters(self) -> Optional[List[dict]]:
         """Gibt die Tron-Chain-Parameter zurück (None bei Netzwerkfehler)."""
@@ -502,6 +552,32 @@ class TronClient:
     # TRC-20 Transfer (USDT)
     # ──────────────────────────────────────────
     
+    @staticmethod
+    def _transfer_parameter(to_address: str, amount_raw: int) -> str:
+        """ABI-Parameter von transfer(address,uint256): beide auf 32 Bytes aufgefuellt."""
+        to_hex = tron_address_to_hex(to_address)
+        if not to_hex:
+            raise ValueError(f"Kann Adresse nicht konvertieren: {to_address}")
+        return to_hex[2:].rjust(64, "0") + format(amount_raw, "064x")
+
+    def estimate_trc20_energy(self, from_address: str, to_address: str, amount_raw: int) -> int:
+        """
+        Energie eines USDT-Transfers laut Probelauf ohne Sendung (0: nicht feststellbar).
+
+        Raises:
+            ValueError: Der Vertrag lehnt die Sendung ab
+        """
+        data = self._post("/wallet/triggerconstantcontract", {
+            "owner_address": from_address,
+            "contract_address": self.network["usdt_contract"],
+            "function_selector": "transfer(address,uint256)",
+            "parameter": self._transfer_parameter(to_address, amount_raw),
+            "visible": True,
+        })
+        if (data.get("transaction", {}).get("ret") or [{}])[0].get("ret") == "FAILED":
+            raise ValueError("Die Sendung würde scheitern, der USDT-Vertrag lehnt sie ab.")
+        return data.get("energy_used", 0)
+
     def create_trc20_transfer(
         self,
         from_address: str,
@@ -534,21 +610,11 @@ class TronClient:
         if not validate_tron_address(to_address):
             raise ValueError(f"Ungültige Empfänger-Adresse: {to_address}")
         
-        # ABI: transfer(address,uint256)
-        to_hex = tron_address_to_hex(to_address)
-        if not to_hex:
-            raise ValueError(f"Kann Adresse nicht konvertieren: {to_address}")
-        
-        # Parameter: address (32 Bytes, links gepadded) + uint256 (32 Bytes)
-        param_address = to_hex[2:].rjust(64, "0")  # Ohne '41', auf 64 Hex Zeichen
-        param_amount = hex(amount_raw)[2:].rjust(64, "0")
-        parameter = param_address + param_amount
-        
         data = self._post("/wallet/triggersmartcontract", {
             "owner_address": from_address,
             "contract_address": contract,
             "function_selector": "transfer(address,uint256)",
-            "parameter": parameter,
+            "parameter": self._transfer_parameter(to_address, amount_raw),
             "fee_limit": fee_limit,
             "call_value": 0,
             "visible": True,
@@ -576,8 +642,18 @@ class TronClient:
         private_key: bytes,
         expected: Optional[dict] = None,
     ) -> dict:
+        """Signiert eine Transaktion lokal und sendet sie ans Netzwerk (siehe sign_checked, broadcast)."""
+        signed_tx, _ = self.sign_checked(unsigned_tx, private_key, expected)
+        return self.broadcast(signed_tx)
+
+    def sign_checked(
+        self,
+        unsigned_tx: dict,
+        private_key: bytes,
+        expected: Optional[dict] = None,
+    ) -> Tuple[dict, int]:
         """
-        Signiert eine Transaktion lokal und sendet sie ans Netzwerk.
+        Prueft und signiert eine Transaktion lokal, sendet nichts.
 
         SICHERHEIT: Es wird NIEMALS blind die vom Server gelieferte txID
         signiert. Stattdessen wird der Hash lokal aus raw_data_hex berechnet
@@ -599,17 +675,16 @@ class TronClient:
                      "owner_address": "41..." (Hex),
                      "contract_address": "41..." (Hex),
                      "to_address": "41..." (Hex),
-                     "amount": <int, Raw-Einheiten>}
+                     "amount": <int, Raw-Einheiten>,
+                     "fee_limit": <int, SUN, default: 100 TRX>}
 
         Returns:
-            Broadcast-Ergebnis: {"txID": ..., "result": ...}
+            (signierte Transaktion, Ablaufzeit in Millisekunden)
 
         Raises:
             RuntimeError: Wenn raw_data_hex fehlt, die txID nicht zum lokal
-                          berechneten Hash passt, die Transaktionsdaten von
-                          der Anforderung abweichen oder der Broadcast
-                          fehlschlägt
-            ConnectionError: Wenn TronGrid nicht erreichbar ist
+                          berechneten Hash passt oder die Transaktionsdaten
+                          von der Anforderung abweichen
         """
         # txID ist der Hash der raw_data
         tx_id = unsigned_tx.get("txID")
@@ -639,8 +714,7 @@ class TronClient:
 
         # SICHERHEIT 2: Inhalt der Transaktion gegen die ursprüngliche
         # Anforderung verifizieren (Empfänger, Betrag, Contract)
-        if expected is not None:
-            self._verify_raw_data(raw_data, expected)
+        ablauf = self._verify_raw_data(raw_data, expected) if expected is not None else 0
 
         # Signieren (lokal berechneter Hash, nicht die Server-txID)
         signature = sign_transaction(tx_hash, private_key)
@@ -649,105 +723,110 @@ class TronClient:
         signed_tx = unsigned_tx.copy()
         signed_tx["signature"] = [signature.hex()]
 
-        # Broadcast
-        result = self._post("/wallet/broadcasttransaction", signed_tx)
+        return signed_tx, ablauf
 
-        if result and result.get("result", False):
-            logger.info(f"Transaktion gesendet: {tx_id}")
-            return {"txID": tx_id, "result": result}
+    def broadcast(self, signed_tx: dict, symbol: str = "", neu: bool = True) -> dict:
+        """
+        Sendet eine signierte Transaktion, ohne Antwort ein zweites Mal. Dieselbe
+        Transaktion (gleiche txID) kann nur einmal ausgefuehrt werden.
 
-        msg = result.get("message", "Unbekannter Fehler") if result else "Keine Antwort"
-        try:
-            # TronGrid liefert Fehlermeldungen oft Hex-kodiert
-            msg = bytes.fromhex(msg).decode("utf-8", errors="ignore")
-        except (ValueError, TypeError):
-            pass
-        logger.error(f"Broadcast fehlgeschlagen: {msg}")
-        raise RuntimeError(f"Broadcast fehlgeschlagen: {msg}")
+        Args:
+            neu: Erste Uebertragung. Nur dann heisst eine Ablehnung sicher, dass
+                 nichts unterwegs ist.
+
+        Returns:
+            {"txID": ..., "result": ...}
+
+        Raises:
+            RuntimeError: Vom Knoten abgelehnt, nichts uebertragen
+            ConnectionError: TronGrid nicht erreichbar, nichts uebertragen
+            VersandUnklar: Uebertragen, aber ohne Bestaetigung
+        """
+        tx_id = signed_tx["txID"]
+        for versuch in (1, 2):
+            try:
+                result = self._post("/wallet/broadcasttransaction", signed_tx)
+            except ConnectionError as e:
+                if neu and versuch == 1 and nicht_uebertragen(e.__cause__):
+                    raise
+                msg = str(e)
+                continue
+            result = result if isinstance(result, dict) else {}
+            code = result.get("code")
+            if result.get("result") or code == "DUP_TRANSACTION_ERROR":  # schon im Netz
+                logger.info(f"Transaktion gesendet: {tx_id}")
+                return {"txID": tx_id, "result": result}
+
+            msg = result.get("message") or code or "Keine Antwort"
+            try:
+                # TronGrid liefert Fehlermeldungen oft Hex-kodiert
+                msg = bytes.fromhex(msg).decode("utf-8", errors="ignore")
+            except (ValueError, TypeError):
+                pass
+            if neu and versuch == 1 and code in ABGELEHNT:
+                logger.error(f"Broadcast fehlgeschlagen: {msg}")
+                raise RuntimeError(f"Broadcast fehlgeschlagen: {msg}")
+        logger.warning(f"Sendung ohne Bestaetigung: {tx_id} ({msg})")
+        raise VersandUnklar(tx_id, symbol, str(msg))
 
     @staticmethod
-    def _verify_raw_data(raw_data: bytes, expected: dict) -> None:
+    def _verify_raw_data(raw_data: bytes, expected: dict) -> int:
         """
-        Verifiziert die dekodierte Transaktion (Tron-Protobuf) gegen die
-        erwarteten Daten. Wirft RuntimeError bei jeder Abweichung.
+        Baut die erwartete Transaktion (Tron-Protobuf) aus den eigenen Werten
+        nach und vergleicht sie bytegenau. Wirft RuntimeError bei jeder Abweichung,
+        gibt sonst die Ablaufzeit in Millisekunden zurueck.
+
+        Nur Felder zu lesen genuegt nicht: Steht ein Feld doppelt da, gilt fuer
+        den Tron-Knoten das letzte. Der Vergleich schliesst auch unbekannte Felder,
+        Memo, Permission_id, call_value und Token-Werte aus.
 
         Schema (Tron Transaction.raw):
-            Feld 11 = repeated Contract
-            Contract: Feld 1 = type (Varint), Feld 2 = parameter (Any)
-            Any: Feld 1 = type_url, Feld 2 = value
+            1 = ref_block_bytes, 4 = ref_block_hash, 8 = expiration,
+            11 = Contract (1 = type, 2 = parameter), 14 = timestamp, 18 = fee_limit
+            parameter (Any): 1 = type_url, 2 = value
         """
         mismatch = RuntimeError(
             "Transaktionsdaten vom Server weichen von der Anforderung ab "
             "— möglicher Angriff"
         )
+        typ = expected.get("type", "")
+        if typ not in ("TransferContract", "TriggerSmartContract"):
+            raise mismatch
+        owner, to = (bytes.fromhex(expected[k]) for k in ("owner_address", "to_address"))
+        amount = int(expected["amount"])
+        if typ == "TransferContract":
+            nummer, fee_limit = 1, 0
+            value = _pb_feld(1, owner) + _pb_feld(2, to) + _pb_feld(3, amount)
+        else:
+            nummer, fee_limit = 31, int(expected.get("fee_limit", TRON_MAINNET["default_fee_limit"]))
+            # transfer(address,uint256) = Selector a9059cbb + Empfaenger + Betrag je 32 Bytes
+            call_data = bytes.fromhex("a9059cbb") + to[1:].rjust(32, b"\x00") + amount.to_bytes(32, "big")
+            value = (_pb_feld(1, owner) + _pb_feld(2, bytes.fromhex(expected["contract_address"]))
+                     + _pb_feld(4, call_data))
+        contract = _pb_feld(1, nummer) + _pb_feld(
+            2, _pb_feld(1, b"type.googleapis.com/protocol." + typ.encode()) + _pb_feld(2, value))
 
+        # Diese vier Werte bestimmt der Server
         try:
-            raw_fields = _pb_parse_fields(raw_data)
-            contracts = _pb_get_fields(raw_fields, 11)
+            felder = {no: wert for no, _, wert in _pb_parse_fields(raw_data)}
         except ValueError as e:
             raise RuntimeError(f"Transaktion nicht dekodierbar: {e}") from e
-
-        # Es darf genau EIN Contract enthalten sein
-        if len(contracts) != 1:
+        block, block_hash, ablauf, zeit = (felder.get(no) for no in (1, 4, 8, 14))
+        if not (isinstance(block, bytes) and len(block) == 2
+                and isinstance(block_hash, bytes) and len(block_hash) == 8
+                and isinstance(ablauf, int) and isinstance(zeit, int)):
             raise mismatch
-
-        try:
-            contract_fields = _pb_parse_fields(contracts[0])
-            any_fields = _pb_parse_fields(_pb_get_field(contract_fields, 2, b""))
-            type_url = _pb_get_field(any_fields, 1, b"").decode("utf-8", errors="replace")
-            value = _pb_get_field(any_fields, 2, b"")
-            param_fields = _pb_parse_fields(value)
-        except ValueError as e:
-            raise RuntimeError(f"Contract nicht dekodierbar: {e}") from e
-
-        expected_type = expected.get("type", "")
-
-        if type_url.endswith("TransferContract") and expected_type == "TransferContract":
-            # TRX-Transfer: Feld 1 = owner, Feld 2 = to, Feld 3 = amount
-            owner = _pb_get_field(param_fields, 1, b"")
-            to = _pb_get_field(param_fields, 2, b"")
-            amount = _pb_get_field(param_fields, 3, 0)
-
-            if owner.hex() != expected["owner_address"].lower():
-                raise mismatch
-            if to.hex() != expected["to_address"].lower():
-                raise mismatch
-            if amount != int(expected["amount"]):
-                raise mismatch
-
-        elif type_url.endswith("TriggerSmartContract") and expected_type == "TriggerSmartContract":
-            # TRC-20: Feld 1 = owner, Feld 2 = contract, Feld 4 = ABI-Daten
-            owner = _pb_get_field(param_fields, 1, b"")
-            contract_addr = _pb_get_field(param_fields, 2, b"")
-            call_data = _pb_get_field(param_fields, 4, b"")
-
-            if owner.hex() != expected["owner_address"].lower():
-                raise mismatch
-            if contract_addr.hex() != expected["contract_address"].lower():
-                raise mismatch
-
-            # ABI: transfer(address,uint256) = Selector a9059cbb
-            #      + 32 Bytes gepaddete Empfänger-Adresse + 32 Bytes Betrag
-            if len(call_data) != 68 or call_data[:4] != bytes.fromhex("a9059cbb"):
-                raise mismatch
-
-            # Empfänger: letzte 20 Bytes des ersten Parameters
-            # (Padding davor muss Null sein)
-            if call_data[4:16] != b"\x00" * 12:
-                raise mismatch
-            abi_to = call_data[16:36]
-            # expected to_address ist 21 Bytes Hex mit 0x41-Prefix
-            if abi_to.hex() != expected["to_address"].lower()[2:]:
-                raise mismatch
-
-            abi_value = int.from_bytes(call_data[36:68], "big")
-            if abi_value != int(expected["amount"]):
-                raise mismatch
-
-        else:
-            # Contract-Typ passt nicht zur Anforderung
+        erwartet = (_pb_feld(1, block) + _pb_feld(4, block_hash) + _pb_feld(8, ablauf)
+                    + _pb_feld(11, contract) + _pb_feld(14, zeit)
+                    + (_pb_feld(18, fee_limit) if fee_limit else b""))
+        if raw_data != erwartet:
             raise mismatch
-    
+        if ablauf > time.time() * 1000 + ABLAUF_MAX_MS:
+            raise RuntimeError(
+                "Die Ablaufzeit der Tron-Transaktion liegt zu weit in der Zukunft, nichts gesendet. "
+                "Bitte prüfen, ob die Uhr des Rechners richtig geht.")
+        return ablauf
+
     # ──────────────────────────────────────────
     # Transaktions-Status
     # ──────────────────────────────────────────

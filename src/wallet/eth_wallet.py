@@ -22,7 +22,9 @@ Abhängigkeiten:
 """
 
 import logging
+import threading
 import time
+from contextlib import contextmanager
 from typing import Dict, List, Optional, Tuple
 from decimal import Decimal
 
@@ -34,7 +36,7 @@ logger = logging.getLogger(__name__)
 
 try:
     from web3 import Web3
-    from web3.exceptions import TransactionNotFound
+    from web3.exceptions import ContractLogicError, TransactionNotFound, Web3RPCError
     from web3.middleware import ExtraDataToPOAMiddleware
     from eth_account import Account
     from eth_account.hdaccount import key_from_seed
@@ -45,8 +47,20 @@ except ImportError:
     HAS_WEB3 = False
     logger.warning("web3 nicht installiert. pip install web3 eth-account")
 
-from .eth_network import ETH_MAINNET, ERC20_ABI
+from .eth_network import ETH_MAINNET, ERC20_ABI, WDOI_CONTRACT
 from .bip39_wordlist import get_mnemonic
+from .fehler import VersandUnklar
+from .tron_network import nicht_uebertragen
+
+# Obergrenzen der Netzwerkgebuehr je Sendung (Wei)
+GEBUEHR_HOCH = 5 * 10**15    # ab 0,005 ETH ausdruecklich nachfragen
+GEBUEHR_MAX = 2 * 10**16     # 0,02 ETH ohne ausdrueckliche Zustimmung
+GEBUEHR_IMMER_MAX = 10**17   # 0,1 ETH, auch mit Zustimmung
+
+# Von der Nonce bis zum Uebertragen darf nur eine Sendung laufen
+_SENDESPERRE = threading.Lock()
+# Eigene Sendungen je Adresse, sie ueberdauern Sperren und erneutes Oeffnen des Wallets
+_SENDUNGEN: Dict[str, List[Dict]] = {}
 
 
 # ──────────────────────────────────────────────
@@ -84,6 +98,51 @@ def validate_eth_address(address: str) -> bool:
     return Web3.is_address(address)
 
 
+def empfaenger_gesperrt(address: str) -> Optional[str]:
+    """Grund, warum an diese Adresse nie gesendet wird, sonst None (ohne Netz)."""
+    ziel = str(address or "").strip().lower()
+    ziel = ziel[2:] if ziel.startswith("0x") else ziel
+    if ziel == "0" * 40:
+        return "Das ist die Nulladresse. Dorthin Gesendetes ist für immer verloren."
+    if ziel == WDOI_CONTRACT[2:].lower():
+        return ("Das ist die Adresse des wDOI-Vertrags, kein Empfänger. "
+                "Dorthin Gesendetes ist für immer verloren.")
+    return None
+
+
+@contextmanager
+def _netzfehler():
+    """Vor dem Uebertragen: Fehler von web3 und requests einheitlich als ConnectionError."""
+    try:
+        yield
+    except (ValueError, ConnectionError, RuntimeError):
+        raise
+    except Exception as e:
+        raise ConnectionError(f"Ethereum-Knoten nicht erreichbar, nichts gesendet: {e}") from e
+
+
+def _sendefehler(e: Exception) -> str:
+    """Ordnet einen Fehler beim Uebertragen ein: "bekannt", "abgelehnt" oder "unklar"."""
+    if nicht_uebertragen(e):
+        return "abgelehnt"
+    if not isinstance(e, Web3RPCError):
+        return "unklar"
+    text = str(e.message).lower()
+    if any(w in text for w in ("already known", "alreadyknown", "already in mempool",
+                               "already imported")):
+        return "bekannt"
+    fehler = (e.rpc_response or {}).get("error") or {}
+    if fehler.get("code") in (-32603, -32002) or any(
+            w in text for w in ("time", "deadline", "internal", "upstream", "gateway", "unavailable")):
+        return "unklar"
+    return "abgelehnt"
+
+
+def _oeffentlich(tx: Dict) -> Dict:
+    """Kopie fuer Liste und Export, ohne interne Felder wie die signierten Bytes."""
+    return {k: v for k, v in tx.items() if not k.startswith("_")}
+
+
 # ──────────────────────────────────────────────
 # Ethereum Wallet
 # ──────────────────────────────────────────────
@@ -118,7 +177,6 @@ class EthWallet:
         self._all_addresses: List[Dict] = []
         self._connected = False
         self._versendet: List[Dict] = []  # eigene Sendungen dieser Sitzung
-        self._verworfen = set()  # davon fehlgeschlagen oder ersetzt (Hash)
         self.letzter_block = 0  # Blockhoehe laut letzter Transaktionsliste
 
     # ──────────────────────────────────────
@@ -150,6 +208,10 @@ class EthWallet:
             try:
                 w3 = Web3(Web3.HTTPProvider(url, request_kwargs={"timeout": 10}))
                 w3.middleware_onion.inject(ExtraDataToPOAMiddleware, layer=0)
+                # Sendungen wiederholt nur _uebertragen(), dort wird die Antwort gedeutet
+                wiederholung = w3.provider.exception_retry_configuration
+                wiederholung.method_allowlist = [
+                    m for m in wiederholung.method_allowlist if m != "eth_sendRawTransaction"]
                 if w3.is_connected():
                     self._w3 = w3
                     self._rpc_url = url
@@ -245,6 +307,7 @@ class EthWallet:
         if self._private_key.startswith("0x"):
             self._private_key = self._private_key[2:]
         self._address = acct.address
+        self._versendet = _SENDUNGEN.setdefault(self._address, [])
 
         logger.info(f"ETH-Adresse abgeleitet: {self._address}")
         return self._address
@@ -393,147 +456,268 @@ class EthWallet:
         }
 
     # ──────────────────────────────────────
-    # ETH senden
+    # Senden (ETH und wDOI)
     # ──────────────────────────────────────
 
-    def send_eth(self, to_address: str, amount_eth: float) -> str:
+    def versand_vorbereiten(self, symbol: str, to_address: str, amount: float) -> Dict:
+        """
+        Prueft eine Sendung und rechnet die Gebuehr aus, signiert und sendet nichts.
+
+        Returns:
+            {"gebuehr": float, "waehrung": "ETH", "geschaetzt": True, "hoch": bool, "hinweise": [str]}
+
+        Raises:
+            ValueError: Empfaenger gesperrt, zu wenig Guthaben oder Gebuehr ueber 0,1 ETH
+            VersandUnklar: Dieselbe Sendung ist noch ungeklaert
+        """
+        symbol = "wDOI" if symbol.upper() == "WDOI" else symbol.upper()
+        an, roh = self._eingabe(symbol, to_address, amount)
+        with _SENDESPERRE, _netzfehler():
+            w3 = self._knoten()
+            offen = self._ungeklaert(w3, symbol, an, roh)
+            if offen:
+                if not offen["block"] and not self._im_netz(w3, offen["hash"]):
+                    raise VersandUnklar(offen["hash"], symbol, "noch ungeklärt")
+                offen["_unklar"] = False
+            tx = self._entwurf(w3, symbol, an, roh, wei_to_eth(GEBUEHR_IMMER_MAX))
+            hinweise = [
+                f"Dieselbe Sendung wurde bereits übertragen ({t['hash']}). "
+                "Das wäre eine zweite Zahlung."
+                for t in self._gleiche(symbol, an, roh) if not t.get("fehlschlag")]
+            hinweise += [
+                f"Ihre frühere Sendung über {t['value']:.8f} {t['symbol']} an {t['to']} ist noch nicht "
+                f"im Netz ({t['hash']}). Sie wird zuerst noch einmal übertragen, beide Beträge gehen "
+                "dann hinaus."
+                for t in self._nachzusenden(w3)]
+            try:
+                code = bytes(w3.eth.get_code(an))
+            except Exception as e:
+                logger.debug("Empfaenger nicht pruefbar: %s", e)
+                code = b""
+            if code and not code.startswith(b"\xef\x01\x00"):  # EIP-7702: gewoehnliches Konto
+                hinweise.append("Der Empfänger ist ein Vertrag, kein gewöhnliches Konto. "
+                                "Bitte nur senden, wenn er Einzahlungen annimmt.")
+        gebuehr = tx["gas"] * tx["gasPrice"]
+        return {"gebuehr": wei_to_eth(gebuehr), "waehrung": "ETH", "geschaetzt": True,
+                "hoch": gebuehr >= GEBUEHR_HOCH, "hinweise": hinweise}
+
+    def send_eth(self, to_address: str, amount_eth: float, max_gebuehr: float = None) -> str:
         """
         Sendet ETH an eine Adresse.
 
         Args:
             to_address: Empfänger-Adresse
             amount_eth: Betrag in ETH
+            max_gebuehr: Höchste zugestimmte Gebühr in ETH (ohne Angabe 0,02)
 
         Returns:
             Transaktions-Hash (0x...)
-        """
-        if not self.is_connected:
-            if not self.connect():
-                raise ConnectionError("Keine Verbindung zu Ethereum")
 
+        Raises:
+            ValueError, ConnectionError: Nichts uebertragen
+            RuntimeError: Vom Knoten abgelehnt
+            VersandUnklar: Uebertragen, aber ohne Bestaetigung
+        """
+        return self._senden("ETH", to_address, amount_eth, max_gebuehr)
+
+    def send_wdoi(self, to_address: str, amount: float, max_gebuehr: float = None) -> str:
+        """Sendet wDOI (ERC-20), Parameter und Fehler wie send_eth()."""
+        return self._senden("wDOI", to_address, amount, max_gebuehr)
+
+    def erneut_uebertragen(self, tx_hash: str) -> str:
+        """
+        Uebertraegt eine ungeklaerte Sendung unveraendert noch einmal. Dieselben
+        signierten Bytes koennen nur einmal ausgefuehrt werden.
+        """
+        with _SENDESPERRE, _netzfehler():
+            tx = next((t for t in self._versendet if t["hash"] == tx_hash and t.get("_roh")), None)
+            if tx is None:
+                raise ValueError("Diese Sendung ist nicht mehr bekannt")
+            if tx.get("fehlschlag"):
+                raise ValueError(tx["fehlschlag"])
+            return self._erneut(self._knoten(), tx)
+
+    def _senden(self, symbol: str, to_address: str, amount: float, max_gebuehr: Optional[float]) -> str:
         if not self._private_key:
             raise ValueError("Kein Private Key geladen")
+        an, roh = self._eingabe(symbol, to_address, amount)
+        with _SENDESPERRE, _netzfehler():
+            w3 = self._knoten()
+            offen = self._ungeklaert(w3, symbol, an, roh)
+            if offen:
+                return self._erneut(w3, offen)
+            tx = self._entwurf(w3, symbol, an, roh, max_gebuehr)
+            tx["nonce"] = self._naechste_nonce(w3)
+            signed = w3.eth.account.sign_transaction(tx, self._private_key)
+            # Vor dem Uebertragen merken: Die Antwort kann verloren gehen
+            eintrag = self._versand_merken(
+                symbol, Web3.to_hex(signed.hash), an, self._als_betrag(symbol, roh), tx["nonce"],
+                signed.raw_transaction, roh)
+            self._uebertragen(w3, eintrag, neu=True)
+            eintrag["_unklar"] = False
+        logger.info(f"{symbol} gesendet: {amount} {symbol} -> {an}, TX: {eintrag['hash']}")
+        return eintrag["hash"]
 
+    def _knoten(self):
+        """Feste Web3-Instanz fuer eine Sendung, auch wenn nebenher neu verbunden wird."""
+        if not self.is_connected and not self.connect():
+            raise ConnectionError("Keine Verbindung zu Ethereum")
+        return self._w3
+
+    def _als_betrag(self, symbol: str, roh: int) -> float:
+        return wei_to_eth(roh) if symbol == "ETH" else raw_to_wdoi(roh, self.network.get("wdoi_decimals", 18))
+
+    def _eingabe(self, symbol: str, to_address: str, amount: float) -> Tuple[str, int]:
+        """Prueft Empfaenger und Betrag ohne Netz, gibt Adresse und Rohbetrag zurueck."""
+        if symbol not in ("ETH", "wDOI"):
+            raise ValueError(f"Unbekannte Währung: {symbol}")
+        if symbol == "wDOI" and not self.network.get("wdoi_contract"):
+            raise ValueError("Kein wDOI-Contract konfiguriert")
+        if not self._address:
+            raise ValueError("Keine Adresse geladen")
         if not validate_eth_address(to_address):
             raise ValueError(f"Ungültige ETH-Adresse: {to_address}")
+        gesperrt = empfaenger_gesperrt(to_address)
+        if gesperrt:
+            raise ValueError(gesperrt)
+        roh = (eth_to_wei(amount) if symbol == "ETH"
+               else wdoi_to_raw(amount, self.network.get("wdoi_decimals", 18)))
+        if roh <= 0:
+            raise ValueError(f"Ungültiger Betrag: {amount} {symbol}")
+        return Web3.to_checksum_address(to_address), roh
 
-        from_addr = Web3.to_checksum_address(self._address)
-        to_addr = Web3.to_checksum_address(to_address)
-        amount_wei = eth_to_wei(amount_eth)
+    def _entwurf(self, w3, symbol: str, an: str, roh: int, max_gebuehr: Optional[float]) -> Dict:
+        """Transaktion ohne Nonce. Prueft Gebuehr und Guthaben, signiert nichts."""
+        von = Web3.to_checksum_address(self._address)
+        if symbol == "ETH":
+            tx, gas = {"to": an, "value": roh}, 21_000
+        else:
+            vertrag = w3.eth.contract(
+                address=Web3.to_checksum_address(self.network["wdoi_contract"]), abi=ERC20_ABI)
+            guthaben = vertrag.functions.balanceOf(von).call()
+            if guthaben < roh:
+                raise ValueError(
+                    f"Unzureichender wDOI-Saldo! "
+                    f"Benötigt: {self._als_betrag(symbol, roh):.6f} wDOI, "
+                    f"Vorhanden: {self._als_betrag(symbol, guthaben):.6f} wDOI"
+                )
+            tx, gas = {"to": vertrag.address, "value": 0,
+                       "data": vertrag.encode_abi("transfer", args=[an, roh])}, 80_000
+        try:
+            geschaetzt = w3.eth.estimate_gas({"from": von, **tx})
+            # 21.000 ist der feste Preis an gewoehnliche Konten, sonst 20 Prozent Reserve
+            gas = geschaetzt if geschaetzt == 21_000 else int(geschaetzt * 1.2)
+        except ContractLogicError as e:
+            raise ValueError(f"Die Sendung würde scheitern, der Vertrag lehnt sie ab: {e}") from e
+        except Exception as e:
+            logger.debug("Gas nicht schaetzbar: %s", e)
+        gas_preis = w3.eth.gas_price
+        gebuehr = gas * gas_preis
+        self._gebuehr_pruefen(gebuehr, max_gebuehr)
 
-        balance = self._w3.eth.get_balance(from_addr)
-        gas_price = self._w3.eth.gas_price
-        gas_limit = 21_000
-        total_cost = amount_wei + (gas_price * gas_limit)
-
-        if balance < total_cost:
+        guthaben, gesamt = w3.eth.get_balance(von), tx["value"] + gebuehr
+        if guthaben < gesamt:
             raise ValueError(
                 f"Unzureichender ETH-Saldo! "
-                f"Benötigt: {wei_to_eth(total_cost):.6f} ETH "
-                f"(inkl. ~{wei_to_eth(gas_price * gas_limit):.6f} ETH Gas), "
-                f"Vorhanden: {wei_to_eth(balance):.6f} ETH"
+                f"Benötigt: {wei_to_eth(gesamt):.6f} ETH "
+                f"(inkl. ~{wei_to_eth(gebuehr):.6f} ETH Gas), "
+                f"Vorhanden: {wei_to_eth(guthaben):.6f} ETH"
             )
+        return {**tx, "gas": gas, "gasPrice": gas_preis, "chainId": self.network["chain_id"]}
 
-        # "pending" berücksichtigt noch nicht bestätigte Transaktionen,
-        # damit aufeinanderfolgende Sends nicht denselben Nonce verwenden
-        nonce = self._w3.eth.get_transaction_count(from_addr, "pending")
-        tx = {
-            "nonce": nonce,
-            "to": to_addr,
-            "value": amount_wei,
-            "gas": gas_limit,
-            "gasPrice": gas_price,
-            "chainId": self.network["chain_id"],
-        }
+    @staticmethod
+    def _gebuehr_pruefen(gebuehr: int, max_gebuehr: Optional[float]):
+        """Der Gaspreis kommt vom Server, deshalb gilt immer eine feste Obergrenze."""
+        eth = wei_to_eth(gebuehr)
+        if gebuehr > (GEBUEHR_MAX if max_gebuehr is None else GEBUEHR_IMMER_MAX):
+            raise ValueError(f"Die Netzwerkgebühr wäre mit {eth:.6f} ETH ungewöhnlich hoch. "
+                             "Nichts gesendet, bitte später noch einmal versuchen.")
+        if max_gebuehr is not None and eth > float(max_gebuehr):
+            raise ValueError(f"Die Gebühr ist gestiegen, auf {eth:.6f} ETH. "
+                             "Nichts gesendet, bitte neu bestätigen.")
 
-        signed = self._w3.eth.account.sign_transaction(tx, self._private_key)
-        tx_hash = self._w3.eth.send_raw_transaction(signed.raw_transaction)
-        tx_hex = Web3.to_hex(tx_hash)  # mit 0x, HexBytes.hex() laesst es weg
-        self._versand_merken("ETH", tx_hex, to_addr, wei_to_eth(amount_wei), nonce)
+    def _gleiche(self, symbol: str, an: str, roh: int) -> List[Dict]:
+        """Eigene Sendungen mit gleicher Waehrung, gleichem Empfaenger und Betrag."""
+        return [t for t in self._versendet
+                if (t["symbol"], t["to"], t["_betrag"]) == (symbol, an, roh)]
 
-        logger.info(f"ETH gesendet: {amount_eth} ETH -> {to_addr}, TX: {tx_hex}")
-        return tx_hex
+    def _ungeklaert(self, w3, symbol: str, an: str, roh: int) -> Optional[Dict]:
+        """Dieselbe Sendung, falls sie ohne Bestaetigung blieb und nicht gescheitert ist."""
+        for tx in self._gleiche(symbol, an, roh):
+            if tx["_unklar"]:
+                self._versand_pruefen([tx], w3.eth)
+                if not tx.get("fehlschlag"):
+                    return tx
+        return None
 
-    # ──────────────────────────────────────
-    # wDOI (ERC-20) senden
-    # ──────────────────────────────────────
-
-    def send_wdoi(self, to_address: str, amount: float) -> str:
-        """
-        Sendet wDOI (ERC-20) an eine Adresse.
-
-        Args:
-            to_address: Empfänger-Adresse (0x...)
-            amount: Betrag in wDOI
-
-        Returns:
-            Transaktions-Hash (0x...)
-        """
-        if not self.is_connected:
-            if not self.connect():
-                raise ConnectionError("Keine Verbindung zu Ethereum")
-
-        if not self._private_key:
-            raise ValueError("Kein Private Key geladen")
-
-        if not validate_eth_address(to_address):
-            raise ValueError(f"Ungültige ETH-Adresse: {to_address}")
-
-        contract_addr = self.network.get("wdoi_contract")
-        if not contract_addr:
-            raise ValueError("Kein wDOI-Contract konfiguriert")
-
-        decimals = self.network.get("wdoi_decimals", 18)
-        from_addr = Web3.to_checksum_address(self._address)
-        to_addr = Web3.to_checksum_address(to_address)
-        contract_addr = Web3.to_checksum_address(contract_addr)
-        raw_amount = wdoi_to_raw(amount, decimals)
-
-        contract = self._w3.eth.contract(address=contract_addr, abi=ERC20_ABI)
-        wdoi_balance = contract.functions.balanceOf(from_addr).call()
-        if wdoi_balance < raw_amount:
-            raise ValueError(
-                f"Unzureichender wDOI-Saldo! "
-                f"Benötigt: {amount:.6f} wDOI, "
-                f"Vorhanden: {raw_to_wdoi(wdoi_balance, decimals):.6f} wDOI"
-            )
-
-        gas_price = self._w3.eth.gas_price
+    @staticmethod
+    def _im_netz(w3, tx_hash: str) -> bool:
+        """Kennt der Knoten die Transaktion (wartend oder im Block)?"""
         try:
-            gas_estimate = contract.functions.transfer(
-                to_addr, raw_amount
-            ).estimate_gas({"from": from_addr})
-            gas_limit = int(gas_estimate * 1.2)
-        except Exception:
-            gas_limit = 80_000
+            return bool(w3.eth.get_transaction(tx_hash))
+        except Exception as e:
+            logger.debug("Sendung %s nicht gefunden: %s", tx_hash, e)
+            return False
 
-        eth_balance = self._w3.eth.get_balance(from_addr)
-        gas_cost = gas_price * gas_limit
-        if eth_balance < gas_cost:
-            raise ValueError(
-                f"Unzureichendes ETH für Gas! "
-                f"Benötigt: ~{wei_to_eth(gas_cost):.6f} ETH, "
-                f"Vorhanden: {wei_to_eth(eth_balance):.6f} ETH"
-            )
+    def _nachzusenden(self, w3) -> List[Dict]:
+        """Wartende eigene Sendungen, die das Netz nicht (mehr) kennt."""
+        wartend = [t for t in self._versendet if not t["block"] and not t.get("fehlschlag")]
+        if not wartend:
+            return []
+        bestaetigt = w3.eth.get_transaction_count(Web3.to_checksum_address(self._address), "latest")
+        return [t for t in wartend if t["nonce"] >= bestaetigt and not self._im_netz(w3, t["hash"])]
 
-        # "pending" berücksichtigt noch nicht bestätigte Transaktionen,
-        # damit aufeinanderfolgende Sends nicht denselben Nonce verwenden
-        nonce = self._w3.eth.get_transaction_count(from_addr, "pending")
-        tx = contract.functions.transfer(to_addr, raw_amount).build_transaction({
-            "from": from_addr,
-            "nonce": nonce,
-            "gas": gas_limit,
-            "gasPrice": gas_price,
-            "chainId": self.network["chain_id"],
-        })
+    def _naechste_nonce(self, w3) -> int:
+        """
+        Naechste Nummer hinter allen eigenen Sendungen. Der Knoten zaehlt wartende
+        nicht immer mit, eine doppelte Nummer wuerde die vorige Zahlung ersetzen.
 
-        signed = self._w3.eth.account.sign_transaction(tx, self._private_key)
-        tx_hash = self._w3.eth.send_raw_transaction(signed.raw_transaction)
-        tx_hex = Web3.to_hex(tx_hash)  # mit 0x, HexBytes.hex() laesst es weg
-        self._versand_merken("wDOI", tx_hex, to_addr, raw_to_wdoi(raw_amount, decimals), nonce)
+        Kennt das Netz eine wartende eigene Sendung nicht mehr, wird sie unveraendert
+        neu uebertragen: Hinter einer Luecke bliebe die neue Sendung haengen.
+        """
+        von = Web3.to_checksum_address(self._address)
+        for tx in self._nachzusenden(w3):
+            try:
+                self._uebertragen(w3, tx)
+            except VersandUnklar as e:
+                raise ConnectionError(
+                    f"Ihre frühere Sendung über {tx['value']:.8f} {tx['symbol']} ({tx['hash']}) nimmt das "
+                    "Ethereum-Netz gerade nicht an, meist weil die Gebühren gestiegen sind. Neue Sendungen "
+                    "müssen so lange warten. Die neue wurde nicht übertragen, bitte später noch einmal "
+                    "versuchen.") from e
+        return max([w3.eth.get_transaction_count(von, "pending"), w3.eth.get_transaction_count(von, "latest")]
+                   + [tx["nonce"] + 1 for tx in self._versendet])
 
-        logger.info(f"wDOI gesendet: {amount} wDOI -> {to_addr}, TX: {tx_hex}")
-        return tx_hex
+    def _erneut(self, w3, tx: Dict) -> str:
+        """Schliesst eine ungeklaerte Sendung ab, mit denselben Bytes statt einer zweiten Zahlung."""
+        if not tx["block"] and not self._im_netz(w3, tx["hash"]):
+            self._uebertragen(w3, tx)
+        tx["_unklar"] = False
+        return tx["hash"]
+
+    def _uebertragen(self, w3, tx: Dict, neu: bool = False):
+        """
+        Uebertraegt die gemerkten Bytes, ohne Antwort ein zweites Mal.
+
+        Nur beim ersten Versuch einer neuen Sendung heisst eine Ablehnung sicher, dass
+        nichts unterwegs ist. Danach kann der fruehere Versuch angekommen sein.
+        """
+        for versuch in (1, 2):
+            try:
+                w3.eth.send_raw_transaction(tx["_roh"])
+                return
+            except Exception as e:
+                art, fehler = _sendefehler(e), e
+            # Auch "nonce too low" kann die eigene, schon ausgefuehrte Sendung meinen
+            if art == "bekannt" or (isinstance(fehler, Web3RPCError) and self._im_netz(w3, tx["hash"])):
+                return
+            if art == "abgelehnt" and neu and versuch == 1:
+                self._versendet.remove(tx)
+                if isinstance(fehler, Web3RPCError):
+                    raise RuntimeError(f"Der Ethereum-Knoten hat die Sendung abgelehnt: {fehler.message}") from fehler
+                raise ConnectionError(f"Ethereum-Knoten nicht erreichbar, nichts gesendet: {fehler}") from fehler
+        logger.warning("Sendung ohne Bestaetigung: %s (%s)", tx["hash"], fehler)
+        raise VersandUnklar(tx["hash"], tx["symbol"], str(fehler)) from fehler
 
     # ──────────────────────────────────────
     # Transaktions-Info
@@ -666,35 +850,40 @@ class EthWallet:
 
     VERWORFEN_NACH = 300  # Sekunden, vorher gilt eine Sendung nie als ersetzt
 
-    def _versand_merken(self, symbol: str, tx_hash: str, to: str, value: float, nonce: int):
-        self._versendet.append({
+    def _versand_merken(self, symbol: str, tx_hash: str, to: str, value: float, nonce: int,
+                        roh: bytes = b"", betrag: int = 0) -> Dict:
+        """roh: signierte Bytes, betrag: Rohbetrag. _unklar gilt, bis der Knoten bestaetigt."""
+        tx = {
             "hash": tx_hash, "from": self._address, "to": to, "value": value, "nonce": nonce,
             "symbol": symbol, "timestamp": int(time.time()), "direction": "sent", "block": 0,
-        })
+            "_roh": roh, "_betrag": betrag, "_unklar": True,
+        }
+        self._versendet.append(tx)
+        return tx
 
     def _pruef_knoten(self):
         """Eigene Verbindung: kurz und ohne Wiederholung, sonst haelt ein stummer Knoten die Liste auf."""
         return Web3(Web3.HTTPProvider(self._rpc_url, request_kwargs={"timeout": 4},
                                       exception_retry_configuration=None))
 
-    def _versand_pruefen(self, wartend: List[Dict]):
+    def _versand_pruefen(self, wartend: List[Dict], knoten=None):
         """Fragt den Ethereum-Knoten, ob eigene Sendungen schon in einem Block stehen."""
         try:
-            knoten = self._pruef_knoten().eth
+            knoten = knoten or self._pruef_knoten().eth
             for tx in wartend:
                 try:
                     beleg = knoten.get_transaction_receipt(tx["hash"])
                 except TransactionNotFound:
-                    # Ersetzt: eine spaetere Sendung mit derselben Nummer steht im Block
+                    # Ersetzt: eine andere Sendung mit derselben Nummer steht im Block. "safe" ist
+                    # einige Minuten alt, bis dahin kennen alle Server den Beleg der eigenen.
                     if (time.time() - tx["timestamp"] > self.VERWORFEN_NACH
-                            and knoten.get_transaction_count(tx["from"], "latest") > tx["nonce"]):
-                        self._verworfen.add(tx["hash"])
+                            and knoten.get_transaction_count(tx["from"], "safe") > tx["nonce"]):
+                        tx.update(fehlschlag="Ersetzt, nichts übertragen", confirmed=True)
                     continue
-                if beleg["status"] == 1:
-                    tx["block"] = beleg["blockNumber"]
-                else:
+                if beleg["status"] != 1:
                     logger.warning("Sendung fehlgeschlagen, nichts uebertragen: %s", tx["hash"])
-                    self._verworfen.add(tx["hash"])
+                    tx.update(fehlschlag="Fehlgeschlagen, nichts übertragen", confirmed=True)
+                tx["block"] = beleg["blockNumber"]
         except Exception as e:  # Knoten nicht erreichbar: beim naechsten Laden wieder
             logger.debug("Sendungen nicht pruefbar: %s", e)
 
@@ -704,19 +893,34 @@ class EthWallet:
 
         pruefen=True fragt fuer wartende Sendungen den Knoten (nicht im Fenster-Thread).
         """
-        bekannt = {t.get("hash") for t in txs} | self._verworfen
+        bekannt = {t.get("hash"): t for t in txs}
+        for tx in self._versendet:  # Stand des Anbieters uebernehmen
+            fund = bekannt.get(tx["hash"]) or {}
+            if fund.get("fehlschlag"):
+                tx.update(fehlschlag=fund["fehlschlag"], confirmed=True)
+            elif fund.get("block"):
+                tx["block"] = fund["block"]
+                tx.pop("fehlschlag", None)
         fehlend = [t for t in self._versendet if t["symbol"] == symbol and t["hash"] not in bekannt]
-        wartend = [t for t in fehlend if not t["block"]]
+        wartend = [t for t in fehlend if not t["block"] and not t.get("fehlschlag")]
         if pruefen and wartend and self._rpc_url:
             self._versand_pruefen(wartend)
-        return [dict(t) for t in reversed(fehlend) if t["hash"] not in self._verworfen] + txs
+        return [_oeffentlich(t) for t in reversed(fehlend)] + txs
+
+    def neue_fehlschlaege(self) -> List[Dict]:
+        """Eigene gescheiterte Sendungen, die seit dem letzten Aufruf erkannt wurden (jede einmal)."""
+        neu = [t for t in self._versendet if t.get("fehlschlag") and not t.get("_gemeldet")]
+        for tx in neu:
+            tx["_gemeldet"] = True
+        return [_oeffentlich(t) for t in neu]
 
     def get_eth_history(self, address: str = None, limit: Optional[int] = 20) -> List[Dict]:
         """
         ETH-Transaktionen (Transfers und eigene Gebuehren), neueste zuerst.
 
         Ausgaenge enthalten die Gebuehr. Transaktionen ohne ETH-Betrag (z.B.
-        wDOI-Transfers) erscheinen mit note="gas". limit=None laedt alles.
+        wDOI-Transfers) erscheinen mit note="Netzwerkgebühr", gescheiterte
+        zusaetzlich mit "fehlschlag". limit=None laedt alles.
         """
         addr = address or self._address
         if not addr:
@@ -743,7 +947,9 @@ class EthWallet:
                 "block": int(tx.get("blockNumber") or 0),
             }
             if from_us and value_wei == 0:
-                entry["note"] = "gas"
+                entry["note"] = "Netzwerkgebühr"
+            if failed:
+                entry["fehlschlag"] = "Fehlgeschlagen, nichts übertragen"
             result.append(entry)
         return self.mit_versendeten("ETH", result, True) if addr == self._address else result
 
@@ -764,5 +970,6 @@ class EthWallet:
             "timestamp": int(tx.get("timeStamp") or 0),
             "direction": "received" if (tx.get("to") or "").lower() == addr.lower() else "sent",
             "block": int(tx.get("blockNumber") or 0),
+            **({"log_index": tx["logIndex"]} if tx.get("logIndex") not in (None, "") else {}),
         } for tx in self._account_history("tokentx", addr, limit, contractaddress=contract)]
         return self.mit_versendeten("wDOI", result, True) if addr == self._address else result

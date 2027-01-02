@@ -36,12 +36,15 @@ import hashlib
 import hmac
 import json
 import logging
+import re
+import secrets
 import time
 import urllib.parse
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Union
 
 import requests
+from urllib3.exceptions import NewConnectionError
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +74,20 @@ def _format_amount(value: Amount) -> str:
 DEFAULT_BASE_URL = "https://sapi.xt.com"
 DEFAULT_SYMBOL = "doi_usdt"
 DEFAULT_TIMEOUT = 15
+KURS_VERALTET_NACH = 24 * 3600  # Sekunden
+
+
+class OrderUnklar(ConnectionError):
+    """
+    Die Order wurde abgeschickt, aber nicht bestätigt: Sie kann bestehen.
+    Mit suche_order(client_order_id) nachsehen, bevor sie wiederholt wird.
+    """
+
+    def __init__(self, client_order_id: str, grund: str = ""):
+        self.client_order_id, self.grund = client_order_id, grund
+        super().__init__(
+            f"XT.com hat nicht geantwortet. Die Order {client_order_id} kann trotzdem bestehen. "
+            "Bitte erst die offenen und ausgeführten Orders prüfen, nicht erneut senden.")
 
 
 # ──────────────────────────────────────────────
@@ -235,34 +252,72 @@ class XTClient:
             logger.error(f"XT.com private GET {path}: {e}")
             raise ConnectionError(f"XT.com API nicht erreichbar: {e}")
 
-    def _private_post(self, path: str, data: dict = None) -> dict:
-        """Authentifizierter POST-Request."""
+    def _order_senden(self, order_data: dict, client_order_id: str = None) -> dict:
+        """
+        Schickt eine Order ab und gibt ihre Kennungen zurück.
+
+        Raises:
+            ConnectionError: nichts abgeschickt oder von der Gegenstelle abgelehnt
+            OrderUnklar: abgeschickt, aber keine lesbare Antwort
+            ValueError: von XT.com abgelehnt
+        """
         self._require_auth()
-        body = json.dumps(data, separators=(",", ":")) if data else ""
+        path = "/v4/order"
+        kennung = client_order_id or self.neue_kennung()
+        if not re.fullmatch(r"[A-Za-z0-9]{4,22}", kennung):
+            raise ValueError("Die Order-Kennung braucht 4 bis 22 Buchstaben oder Ziffern")
+        body = json.dumps({**order_data, "clientOrderId": kennung}, separators=(",", ":"))
         headers = self._sign("POST", path, body=body)
-        url = f"{self.base_url}{path}"
+        resp = None
         try:
-            resp = self.session.post(url, data=body, headers=headers, timeout=DEFAULT_TIMEOUT)
+            resp = self.session.post(f"{self.base_url}{path}", data=body, headers=headers,
+                                     timeout=DEFAULT_TIMEOUT)
             resp.raise_for_status()
-            return resp.json()
+            data = resp.json()
+            if not isinstance(data, dict) or "rc" not in data:
+                raise ValueError("unlesbare Antwort")
         except requests.exceptions.HTTPError as e:
             logger.error(f"XT.com private POST {path}: {e}")
+            if e.response is None or e.response.status_code >= 500:
+                raise OrderUnklar(kennung, str(e)) from e
             self._raise_http_error(path, e)
-        except requests.exceptions.RequestException as e:
+        except (requests.exceptions.RequestException, ValueError) as e:
             logger.error(f"XT.com private POST {path}: {e}")
-            raise ConnectionError(f"XT.com API nicht erreichbar: {e}")
+            if resp is None and not self._abgeschickt(e):
+                raise ConnectionError(f"XT.com API nicht erreichbar: {e}") from e
+            raise OrderUnklar(kennung, str(e)) from e
 
-    def _private_delete(self, path: str, params: dict = None) -> dict:
-        """Authentifizierter DELETE-Request."""
+        if data["rc"] != 0:
+            raise ValueError(f"Order fehlgeschlagen: {data.get('mc', 'Unbekannt')}")
+        result = data.get("result")
+        return {
+            "order_id": str(result.get("orderId", "")) if isinstance(result, dict) else str(result or ""),
+            "client_order_id": kennung,
+            "symbol": order_data["symbol"],
+            "side": order_data["side"],
+            "type": order_data["type"],
+            "status": "NEW",
+        }
+
+    @staticmethod
+    def _abgeschickt(fehler: Exception) -> bool:
+        """Kann die Anfrage trotz dieses Fehlers bei XT.com angekommen sein?"""
+        grund = getattr(fehler.args[0] if fehler.args else None, "reason", None)
+        if isinstance(fehler, requests.exceptions.ConnectTimeout) or isinstance(grund, NewConnectionError):
+            return False  # keine Verbindung zustande gekommen
+        return isinstance(fehler, (requests.exceptions.Timeout, requests.exceptions.ConnectionError,
+                                   requests.exceptions.ChunkedEncodingError,
+                                   requests.exceptions.ContentDecodingError))
+
+    def _private_delete(self, path: str, data: dict = None) -> dict:
+        """Authentifizierter DELETE-Request, Parameter gehören als JSON in den Körper."""
         self._require_auth()
-        # Query-String einmal bauen: identisch signieren und senden
-        query = self._build_query(params)
-        headers = self._sign("DELETE", path, query=query)
+        # Körper einmal bauen: identisch signieren und senden
+        body = json.dumps(data, separators=(",", ":")) if data else ""
+        headers = self._sign("DELETE", path, body=body)
         url = f"{self.base_url}{path}"
-        if query:
-            url += f"?{query}"
         try:
-            resp = self.session.delete(url, headers=headers, timeout=DEFAULT_TIMEOUT)
+            resp = self.session.delete(url, data=body, headers=headers, timeout=DEFAULT_TIMEOUT)
             resp.raise_for_status()
             return resp.json()
         except requests.exceptions.HTTPError as e:
@@ -289,7 +344,9 @@ class XTClient:
         Aktueller Preis eines Trading-Paars.
 
         Returns:
-            {"symbol": "doi_usdt", "price": 0.033, "time": ...}
+            {"symbol": "doi_usdt", "price": 0.033, "time": ...,
+             "stand": Unix-Sekunden des Kurses (0 = unbekannt),
+             "veraltet": True, wenn er älter als 24 Stunden oder sein Alter unbekannt ist}
         """
         sym = symbol or self.symbol
         data = self._public_get("/v4/public/ticker/price", {"symbol": sym})
@@ -297,11 +354,25 @@ class XTClient:
         if isinstance(result, list):
             result = result[0] if result else {}
 
+        stand = int(result.get("t") or 0) // 1000
         return {
             "symbol": result.get("s", sym),
             "price": float(result.get("p", 0)),
             "time": result.get("t"),
+            "stand": stand,
+            "veraltet": time.time() - stand > KURS_VERALTET_NACH,
         }
+
+    def ist_gelistet(self, symbol: str = None) -> Optional[bool]:
+        """Bietet XT.com den Handel mit diesem Paar an? None: nicht feststellbar."""
+        sym = symbol or self.symbol
+        try:
+            symbole = self._public_get("/v4/public/symbol", {"symbol": sym})["result"]["symbols"]
+            return any(s["symbol"].lower() == sym.lower() and s.get("tradingEnabled") is not False
+                       for s in symbole)
+        except Exception as e:
+            logger.warning(f"XT.com: Handelsstatus von {sym} nicht feststellbar: {e}")
+            return None
 
     def get_ticker_24h(self, symbol: str = None) -> dict:
         """
@@ -323,8 +394,8 @@ class XTClient:
             "open": float(result.get("o", 0)),       # Open
             "high": float(result.get("h", 0)),       # High
             "low": float(result.get("l", 0)),        # Low
-            "volume": float(result.get("v", 0)),     # Volume (base)
-            "quote_volume": float(result.get("qv", 0)),  # Volume (quote/USDT)
+            "volume": float(result.get("q", 0)),        # Menge in DOI
+            "quote_volume": float(result.get("v", 0)),  # Umsatz in USDT
             "change_pct": float(result.get("cr", 0)) * 100,  # Change %
         }
 
@@ -560,6 +631,7 @@ class XTClient:
         price: Amount,
         quantity: Amount,
         symbol: str = None,
+        client_order_id: str = None,
     ) -> dict:
         """
         Erstellt eine Limit-Order.
@@ -569,9 +641,13 @@ class XTClient:
             price: Limit-Preis in USDT (float, str oder Decimal)
             quantity: Menge DOI (float, str oder Decimal)
             symbol: Trading-Paar (default: doi_usdt)
+            client_order_id: eigene Kennung aus neue_kennung(), sonst wird eine erzeugt
 
         Returns:
-            {"order_id": str, ...}
+            {"order_id": str, "client_order_id": str, ...}
+
+        Raises:
+            OrderUnklar: abgeschickt, aber nicht bestätigt
         """
         sym = symbol or self.symbol
         order_data = {
@@ -585,21 +661,7 @@ class XTClient:
             "quantity": _format_amount(quantity),
         }
 
-        data = self._private_post("/v4/order", order_data)
-
-        if data.get("rc") != 0:
-            raise ValueError(f"Order fehlgeschlagen: {data.get('mc', 'Unbekannt')}")
-
-        result = data.get("result", {})
-        return {
-            "order_id": str(result.get("orderId", "")),
-            "symbol": sym,
-            "side": side.upper(),
-            "price": price,
-            "quantity": quantity,
-            "type": "LIMIT",
-            "status": "NEW",
-        }
+        return {**self._order_senden(order_data, client_order_id), "price": price, "quantity": quantity}
 
     def place_market_order(
         self,
@@ -607,6 +669,7 @@ class XTClient:
         quantity: Amount = None,
         quote_quantity: Amount = None,
         symbol: str = None,
+        client_order_id: str = None,
     ) -> dict:
         """
         Erstellt eine Market-Order.
@@ -617,15 +680,20 @@ class XTClient:
             quote_quantity: USDT-Betrag (Pflicht für BUY – XT.com Spot
                             akzeptiert bei MARKET-BUY nur quoteQty)
             symbol: Trading-Paar
+            client_order_id: eigene Kennung aus neue_kennung(), sonst wird eine erzeugt
 
         Returns:
-            {"order_id": str, ...}
+            {"order_id": str, "client_order_id": str, ...}
+
+        Raises:
+            OrderUnklar: abgeschickt, aber nicht bestätigt
         """
         sym = symbol or self.symbol
         order_data = {
             "symbol": sym,
             "side": side.upper(),
             "type": "MARKET",
+            "timeInForce": "IOC",  # Pflichtfeld laut doc.xt.com
             "bizType": "SPOT",
         }
 
@@ -643,18 +711,31 @@ class XTClient:
         else:
             raise ValueError("quantity oder quote_quantity muss angegeben werden")
 
-        data = self._private_post("/v4/order", order_data)
+        return self._order_senden(order_data, client_order_id)
 
-        if data.get("rc") != 0:
-            raise ValueError(f"Order fehlgeschlagen: {data.get('mc', 'Unbekannt')}")
+    @staticmethod
+    def neue_kennung() -> str:
+        """
+        Eindeutige Kennung (clientOrderId) für eine Order. Bei einer Wiederholung
+        derselben Order dieselbe Kennung verwenden.
+        """
+        return "ix" + secrets.token_hex(10)
 
-        result = data.get("result", {})
+    @staticmethod
+    def _order_lesen(o: dict, sym: str = "") -> dict:
+        """Order aus der Antwort von XT.com. Leere Zahlenfelder gelten als 0."""
         return {
-            "order_id": str(result.get("orderId", "")),
-            "symbol": sym,
-            "side": side.upper(),
-            "type": "MARKET",
-            "status": "NEW",
+            "order_id": str(o.get("orderId", "")),
+            "client_order_id": o.get("clientOrderId") or "",
+            "symbol": o.get("symbol", sym),
+            "side": o.get("side", ""),
+            "type": o.get("type", ""),
+            "price": float(o.get("price") or 0),
+            "quantity": float(o.get("origQty") or 0),
+            "filled": float(o.get("executedQty") or 0),
+            "avg_price": float(o.get("avgPrice") or 0),
+            "status": o.get("state", ""),
+            "time": o.get("time", 0),
         }
 
     def get_open_orders(self, symbol: str = None) -> List[dict]:
@@ -666,26 +747,12 @@ class XTClient:
               "quantity": float, "filled": float, "status": str}, ...]
         """
         sym = symbol or self.symbol
-        data = self._private_get("/v4/open-order", {"symbol": sym})
+        data = self._private_get("/v4/open-order", {"symbol": sym, "bizType": "SPOT"})
 
         if data.get("rc") != 0:
             raise ValueError(f"XT.com API-Fehler: {data.get('mc', 'Unbekannt')}")
 
-        orders = data.get("result", [])
-        return [
-            {
-                "order_id": str(o.get("orderId", "")),
-                "symbol": o.get("symbol", sym),
-                "side": o.get("side", ""),
-                "type": o.get("type", ""),
-                "price": float(o.get("price", 0)),
-                "quantity": float(o.get("origQty", 0)),
-                "filled": float(o.get("executedQty", 0)),
-                "status": o.get("state", ""),
-                "time": o.get("time", 0),
-            }
-            for o in orders
-        ]
+        return [self._order_lesen(o, sym) for o in data.get("result") or []]
 
     def cancel_order(self, order_id: str) -> dict:
         """
@@ -705,12 +772,26 @@ class XTClient:
         return {"order_id": order_id, "status": "CANCELED"}
 
     def cancel_all_orders(self, symbol: str = None) -> dict:
-        """Storniert alle offenen Orders."""
+        """
+        Storniert alle offenen Orders des Handelspaars und prüft das Ergebnis.
+
+        Raises:
+            RuntimeError: danach sind noch Orders offen
+        """
         sym = symbol or self.symbol
-        data = self._private_delete("/v4/open-order", {"symbol": sym})
+        data = self._private_delete("/v4/open-order", {"bizType": "SPOT", "symbol": sym})
 
         if data.get("rc") != 0:
             raise ValueError(f"Stornierung fehlgeschlagen: {data.get('mc', 'Unbekannt')}")
+
+        # Die Börse braucht für die Stornierung womöglich einen Moment
+        for pause in (0, 0.5, 1, 2):
+            time.sleep(pause)
+            offen = self.get_open_orders(sym)
+            if not offen:
+                break
+        else:
+            raise RuntimeError(f"Noch {len(offen)} offene Orders bei XT.com, bitte dort prüfen")
 
         return {"symbol": sym, "status": "ALL_CANCELED"}
 
@@ -726,19 +807,7 @@ class XTClient:
         if data.get("rc") != 0:
             raise ValueError(f"XT.com API-Fehler: {data.get('mc', 'Unbekannt')}")
 
-        o = data.get("result", {})
-        return {
-            "order_id": str(o.get("orderId", "")),
-            "symbol": o.get("symbol", ""),
-            "side": o.get("side", ""),
-            "type": o.get("type", ""),
-            "price": float(o.get("price", 0)),
-            "quantity": float(o.get("origQty", 0)),
-            "filled": float(o.get("executedQty", 0)),
-            "avg_price": float(o.get("avgPrice", 0)),
-            "status": o.get("state", ""),
-            "time": o.get("time", 0),
-        }
+        return self._order_lesen(data.get("result") or {})
 
     def get_order_history(self, symbol: str = None, limit: int = 20) -> List[dict]:
         """
@@ -748,27 +817,30 @@ class XTClient:
             [{"order_id": str, "side": str, ...}, ...]
         """
         sym = symbol or self.symbol
-        data = self._private_get("/v4/history-order", {"symbol": sym, "limit": limit})
+        data = self._private_get("/v4/history-order", {
+            "symbol": sym, "bizType": "SPOT", "limit": limit})
 
         if data.get("rc") != 0:
             raise ValueError(f"XT.com API-Fehler: {data.get('mc', 'Unbekannt')}")
 
-        orders = data.get("result", [])
-        return [
-            {
-                "order_id": str(o.get("orderId", "")),
-                "symbol": o.get("symbol", sym),
-                "side": o.get("side", ""),
-                "type": o.get("type", ""),
-                "price": float(o.get("price", 0)),
-                "quantity": float(o.get("origQty", 0)),
-                "filled": float(o.get("executedQty", 0)),
-                "avg_price": float(o.get("avgPrice", 0)),
-                "status": o.get("state", ""),
-                "time": o.get("time", 0),
-            }
-            for o in orders
-        ]
+        # Laut Doku {"hasPrev": …, "hasNext": …, "items": [...]}
+        result = data.get("result") or []
+        orders = result.get("items") or [] if isinstance(result, dict) else result
+        return [self._order_lesen(o, sym) for o in orders]
+
+    def suche_order(self, client_order_id: str, symbol: str = None) -> Optional[dict]:
+        """
+        Sucht eine Order nach ihrer eigenen Kennung, auch ausgeführte und stornierte.
+
+        Returns:
+            Order wie get_order() oder None, wenn XT.com sie (noch) nicht kennt
+        """
+        # Erst die offenen: Wird die Order zwischendurch ausgeführt, steht sie im Verlauf
+        for abfrage in (self.get_open_orders, lambda sym: self.get_order_history(sym, limit=100)):
+            for order in abfrage(symbol):
+                if order["client_order_id"] == client_order_id:
+                    return order
+        return None
 
     # ──────────────────────────────────────────
     # Hilfsfunktionen

@@ -11,7 +11,10 @@ Eingabeformat je Transaktion (normalisiert, wie in WalletApp._normalize_tx):
         "hash": str, "direction": "received"|"sent"|"unknown",
         "value": float, "symbol": "DOI"|"TRX"|"USDT"|"ETH"|"wDOI",
         "timestamp": int (Unix, 0 = unbekannt), "from": str, "to": str,
-        "block": int (0 = unbestaetigt), "note": str (optional, z.B. "gas")
+        "block": int (0 = unbestaetigt), "note": str (optional, z.B. "gas"),
+        "log_index": Platz in der Transaktion (optional, nur USDT und wDOI),
+        "fehlschlag": str (optional, gescheiterte Sendung, zaehlt mit Betrag 0,
+                      eine Zeile mit note="Netzwerkgebühr" aber voll)
     }
 
 CSV-Format: Semikolon-getrennt, UTF-8 mit BOM, Dezimalkomma, CRLF –
@@ -85,7 +88,11 @@ def tx_to_row(tx: dict, wallet_name: str, notes: Optional[dict] = None) -> dict:
         value = float(value)
     except (TypeError, ValueError):
         value = 0.0
-    signed = -abs(value) if direction == "sent" else abs(value)
+    fehlschlag = str(tx.get("fehlschlag") or "")
+    if fehlschlag and tx.get("note") != "Netzwerkgebühr":  # die Gebuehr ist trotzdem bezahlt
+        value = 0.0
+    # "or 0.0": aus -0.0 wuerde in der CSV "-0"
+    signed = (-abs(value) or 0.0) if direction == "sent" else abs(value)
     if direction == "unknown":
         signed = 0.0
     date_str, time_str = _ts_to_date_time(tx.get("timestamp", 0))
@@ -101,6 +108,8 @@ def tx_to_row(tx: dict, wallet_name: str, notes: Optional[dict] = None) -> dict:
         note = str(tx.get("note"))
         if note == "gas":
             note = "Gas-Gebuehr"
+    if fehlschlag:
+        note = f"{fehlschlag} ({note})" if note else fehlschlag
 
     return {
         "Datum": date_str,
@@ -125,7 +134,9 @@ def build_rows(wallet_name: str, symbol: str, txs: Iterable[dict],
     Erzeugt die Export-Zeilen fuer ein Wallet und eine Waehrung.
 
     Transaktionen anderer Waehrungen werden ignoriert, Dubletten (gleicher
-    Hash + gleiche Notiz) entfernt, Sortierung neueste zuerst.
+    Hash + gleiche Notiz) entfernt, Sortierung neueste zuerst. Eine Token-
+    Transaktion kann mehrere Buchungen enthalten: Bei USDT und wDOI ist nur
+    gleich, was auch denselben log_index hat. Fehlt er, bleibt alles stehen.
     """
     seen = set()
     rows = []
@@ -134,10 +145,12 @@ def build_rows(wallet_name: str, symbol: str, txs: Iterable[dict],
             continue
         if str(tx.get("symbol", "")) != symbol:
             continue
-        key = (tx.get("hash", ""), tx.get("note", ""))
-        if key in seen:
-            continue
-        seen.add(key)
+        log_index = tx.get("log_index")
+        if symbol not in ("USDT", "wDOI") or log_index is not None:
+            key = (tx.get("hash", ""), tx.get("note", ""), log_index)
+            if key in seen:
+                continue
+            seen.add(key)
         rows.append(tx_to_row(tx, wallet_name, notes))
     rows.sort(key=lambda r: (r["Datum"] and datetime.strptime(
         r["Datum"] + " " + r["Zeit"], "%d.%m.%Y %H:%M:%S").timestamp() or 0),
@@ -150,6 +163,16 @@ def safe_filename(text: str, max_len: int = 60) -> str:
     cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', "_", str(text)).strip(" ._")
     cleaned = re.sub(r"\s+", " ", cleaned)
     return (cleaned or "Wallet")[:max_len]
+
+
+def eindeutiger_name(name: str, vergeben: set) -> str:
+    """Walletname, der auch als Dateiname nur einmal vorkommt, sonst mit " (2)"."""
+    versuch, n = name, 1
+    while safe_filename(versuch).lower() in vergeben:
+        n += 1
+        versuch = f"{str(name)[:50]} ({n})"
+    vergeben.add(safe_filename(versuch).lower())
+    return versuch
 
 
 def safe_sheet_name(text: str, used: Optional[set] = None) -> str:
