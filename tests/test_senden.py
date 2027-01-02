@@ -161,7 +161,10 @@ class TestEthereum(unittest.TestCase):
         wallet._w3 = Web3(provider)
         with mock.patch.object(EthWallet, "is_connected", True):
             for send, amount in ((wallet.send_eth, 0.0123), (wallet.send_wdoi, 12.5)):
-                send(target, amount)
+                tx_id = send(target, amount)
+                self.assertEqual(tx_id, Web3.to_hex(Web3.keccak(hexstr=provider.raw)))
+                gemerkt = wallet._versendet[-1]
+                self.assertEqual((gemerkt["hash"], gemerkt["to"], gemerkt["value"]), (tx_id, target, amount))
                 self.assertEqual(Account.recover_transaction(provider.raw), account.address)
                 nonce, _, _, to, value, data, v, _, _ = rlp.decode(bytes.fromhex(provider.raw[2:]))
                 self.assertEqual(nonce, b"\x05")

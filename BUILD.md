@@ -63,7 +63,7 @@ Der folgende Befehl kopiert nur EXE, Konfigurations-Vorlage und Handbücher in
 einen neuen, leeren Ordner und packt diesen. Vorher die Version anpassen:
 
 ```powershell
-$version = "0.9.13"
+$version = "0.9.14"
 $paket = Join-Path $env:TEMP "DOI-Wallet-iX-$(New-Guid)"
 New-Item -ItemType Directory "$paket\config" | Out-Null
 Copy-Item "dist\DOI-Wallet-iX.exe" $paket
