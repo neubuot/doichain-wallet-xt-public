@@ -9,12 +9,14 @@ Unterstützt Outputs an:
   - P2SH   (Script-Hash, 3...)
   - P2WPKH (Native SegWit, dc1q... 20 Bytes)
   - P2WSH  (Native SegWit, dc1q... 32 Bytes)
-  - P2TR   (Taproot, dc1p... 32 Bytes)
+  - P2TR   (Taproot, dc1p... 32 Bytes), den Versand dorthin sperrt
+    doi_wallet.empfaenger_gesperrt(), solange Taproot nicht aktiv ist
 
 Transaktionsformat: Version 1, Inputs nur P2PKH-signiert.
 """
 
 import math
+import re
 import struct
 import hashlib
 from typing import Optional
@@ -22,6 +24,7 @@ from typing import Optional
 from .crypto_utils import (
     hash256,
     encode_varint,
+    decode_varint,
     address_to_pubkey_hash,
     address_to_script_pubkey,
     doi_to_satoshi,
@@ -37,6 +40,12 @@ SIGHASH_ALL = 0x01
 # keine Witness-Serialisierung) – andere Input-Typen müssen abgelehnt werden,
 # sonst entstehen ungültige Signaturen und festsitzende/verlorene Coins.
 P2PKH_VERSION_BYTES = (0x34, 0x6F)
+
+MAX_SATOSHI = 21_000_000 * 100_000_000
+
+# Größere Transaktionen leitet kein Knoten weiter. Ein Eingang braucht bis zu 149 Byte.
+MAX_GROESSE = 100_000
+MAX_EINGAENGE = 670
 
 
 def _assert_p2pkh_utxo(utxo: "UTXO"):
@@ -72,6 +81,15 @@ class UTXO:
         address: str,
         height: int = 0,
     ):
+        # Die Angaben kommen vom Server und gehen in die signierten Daten ein.
+        # Eine zu lange tx_hash würde die Signatur für eine ganz andere
+        # Transaktion gültig machen.
+        if not (isinstance(tx_hash, str) and re.fullmatch("[0-9a-fA-F]{64}", tx_hash)
+                and type(tx_pos) is int and 0 <= tx_pos <= 0xFFFFFFFF
+                and type(value) is int and 0 < value <= MAX_SATOSHI
+                and type(height) is int):
+            raise ValueError("Der DOI-Server liefert ungültige Angaben zu einem Eingang. "
+                             "Es wurde nichts gesendet.")
         self.tx_hash = tx_hash     # 64 Hex-Zeichen
         self.tx_pos = tx_pos       # Output-Index
         self.value = value         # Wert in Satoshis
@@ -82,11 +100,57 @@ class UTXO:
     def outpoint(self) -> bytes:
         """Serialisierter Outpoint (32 Bytes txid + 4 Bytes index)."""
         # txid in reversed byte order (little-endian)
-        txid_bytes = bytes.fromhex(self.tx_hash)[::-1]
-        return txid_bytes + struct.pack("<I", self.tx_pos)
+        outpoint = bytes.fromhex(self.tx_hash)[::-1] + struct.pack("<I", self.tx_pos)
+        if len(outpoint) != 36:
+            raise ValueError("Ungültiger Outpoint")
+        return outpoint
 
     def __repr__(self):
         return f"UTXO({self.tx_hash[:8]}...:{self.tx_pos}, {satoshi_to_doi(self.value)} DOI)"
+
+
+def lies_transaktion(roh_hex: str, tx_hash: str) -> tuple[list, list]:
+    """
+    Zerlegt eine vom Server gelieferte Rohtransaktion und stellt über den Hash
+    sicher, dass es wirklich die Transaktion tx_hash ist.
+
+    Returns:
+        (Eingänge als (Outpoint, scriptSig), Ausgänge als (Betrag, scriptPubKey))
+
+    Raises:
+        ValueError: Wenn die Daten nicht zu tx_hash gehören.
+    """
+    def stueck(pos, laenge):
+        if pos + laenge > len(roh):
+            raise ValueError("zu kurz")
+        return roh[pos:pos + laenge]
+
+    try:
+        roh = bytes.fromhex(roh_hex)
+        # Mit Witness folgen auf die Version Marker und Flag. Sie und die
+        # Witness-Daten gehören nicht zum Hash.
+        beginn = pos = 6 if roh[4:6] == b"\x00\x01" else 4
+        eingaenge, ausgaenge = [], []
+        anzahl, pos = decode_varint(roh, pos)
+        if anzahl == 0:
+            raise ValueError("keine Eingänge")
+        for _ in range(anzahl):
+            outpoint = stueck(pos, 36)
+            laenge, pos = decode_varint(roh, pos + 36)
+            eingaenge.append((outpoint, stueck(pos, laenge)))
+            pos += laenge + 4
+        anzahl, pos = decode_varint(roh, pos)
+        for _ in range(anzahl):
+            betrag = struct.unpack("<Q", stueck(pos, 8))[0]
+            laenge, pos = decode_varint(roh, pos + 8)
+            ausgaenge.append((betrag, stueck(pos, laenge)))
+            pos += laenge
+        if hash256(roh[:4] + stueck(beginn, pos - beginn) + roh[-4:])[::-1].hex() == tx_hash.lower():
+            return eingaenge, ausgaenge
+    except (ValueError, TypeError, IndexError, struct.error):
+        pass
+    raise ValueError("Der DOI-Server liefert eine falsche Vorgänger-Transaktion. "
+                     "Es wurde nichts gesendet.")
 
 
 class TxInput:
@@ -477,11 +541,20 @@ def _estimate_tx_size(n_inputs: int, n_outputs: int) -> int:
     return 10 + n_inputs * 148 + n_outputs * 34
 
 
+class NichtGenug(ValueError):
+    """Das verwendbare Guthaben reicht nicht."""
+
+
+def _nach_vorrang(utxos: list[UTXO]) -> list[UTXO]:
+    """Bestätigte Eingänge zuerst, je Gruppe die größten vorn."""
+    return sorted(utxos, key=lambda u: (u.height <= 0, -u.value))
+
+
 def select_utxos(utxos: list[UTXO], target_value: int, fee_per_byte: int = FEE_PER_BYTE) -> tuple[list[UTXO], int]:
     """
     Wählt UTXOs für eine Transaktion aus (einfacher Greedy-Algorithmus).
 
-    Strategie: Sortiert nach Wert (größte zuerst), nimmt UTXOs
+    Strategie: Bestätigte zuerst, darin die größten, nimmt UTXOs
     bis der Zielwert + geschätzte Gebühren erreicht ist. Geprüft wird
     konsistent zuerst die 2-Output-Variante (Empfänger + Wechselgeld);
     reicht es dafür nicht, aber für die 1-Output-Variante (kein
@@ -501,7 +574,7 @@ def select_utxos(utxos: list[UTXO], target_value: int, fee_per_byte: int = FEE_P
     Raises:
         ValueError: Wenn nicht genügend Guthaben vorhanden
     """
-    sorted_utxos = sorted(utxos, key=lambda u: u.value, reverse=True)
+    sorted_utxos = _nach_vorrang(utxos)
 
     selected = []
     total = 0
@@ -523,7 +596,7 @@ def select_utxos(utxos: list[UTXO], target_value: int, fee_per_byte: int = FEE_P
     # Auch mit allen UTXOs reicht es nicht
     total_available = sum(u.value for u in utxos)
     estimated_fee = _estimate_tx_size(max(len(sorted_utxos), 1), 1) * fee_per_byte
-    raise ValueError(
+    raise NichtGenug(
         f"Nicht genügend Guthaben: "
         f"verfügbar {satoshi_to_doi(total_available)} DOI, "
         f"benötigt {satoshi_to_doi(target_value + estimated_fee)} DOI "
@@ -539,6 +612,7 @@ def build_transaction(
     keypairs: dict[str, bytes],
     fee_per_byte: int = FEE_PER_BYTE,
     dust_threshold: int = 546,
+    signieren: bool = True,
 ) -> Transaction:
     """
     Erstellt eine vollständig signierte Transaktion.
@@ -551,6 +625,7 @@ def build_transaction(
         keypairs: Dict von {adresse: private_key_bytes}
         fee_per_byte: Gebühr pro Byte
         dust_threshold: Minimum-Output (darunter kein Wechselgeld)
+        signieren: False liefert die fertige Transaktion noch ohne Signatur
     
     Returns:
         Signierte Transaction
@@ -568,13 +643,12 @@ def build_transaction(
     # 1. Initiale UTXO-Auswahl mit grober Gebühren-Schätzung
     selected_list, fee = select_utxos(utxos, amount_satoshi, fee_per_byte)
     selected = list(selected_list)
-    # Restliche UTXOs (größte zuerst), falls die reale Gebühr mehr Inputs erfordert
-    remaining = [u for u in sorted(utxos, key=lambda u: u.value, reverse=True)
-                 if u not in selected]
+    # Restliche UTXOs, falls die reale Gebühr mehr Inputs erfordert
+    remaining = [u for u in _nach_vorrang(utxos) if u not in selected]
 
     def _insufficient(needed: int) -> ValueError:
         total_available = sum(u.value for u in utxos)
-        return ValueError(
+        return NichtGenug(
             f"Nicht genügend Guthaben: "
             f"verfügbar {satoshi_to_doi(total_available)} DOI, "
             f"benötigt {satoshi_to_doi(needed)} DOI (inkl. Gebühren)"
@@ -614,11 +688,17 @@ def build_transaction(
         if change > dust_threshold:
             tx.add_output(change_address, change)
 
+        if tx.size > MAX_GROESSE:
+            moeglich = (sum(u.value for u in _nach_vorrang(utxos)[:MAX_EINGAENGE])
+                        - math.ceil(MAX_GROESSE * fee_per_byte))
+            raise ValueError("Zu viele kleine Eingänge für eine Sendung. Bitte in kleineren Beträgen "
+                             f"senden, höchstens etwa {satoshi_to_doi(max(0, moeglich))} DOI.")
+
         # 4. Gebühr gegen die Obergrenze der Größe prüfen (unsigniert rechnet
         #    size mit der längsten Signatur), erst dann signieren
         required_fee = math.ceil(tx.size * fee_per_byte)
         if tx.fee >= required_fee:
-            return tx.sign()
+            return tx.sign() if signieren else tx
 
         # Gebühr war zu niedrig geschätzt → mit korrigierter Gebühr neu bauen
         fee = required_fee

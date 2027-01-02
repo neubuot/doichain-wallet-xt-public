@@ -30,6 +30,8 @@ class TestOrder(unittest.TestCase):
         """Gibt aus, was an die Boerse ging, was der Dialog zeigte und den Status."""
         app = SimpleNamespace(
             xt=mock.Mock(has_credentials=True), wm=None, status="",
+            _order_btn=mock.Mock(), _order_unklar={}, _xt_ruht=False, _safe_after=lambda ms, cb: cb(),
+            _load_exchange_data=lambda: None, _xt_fehlertext=WalletApp._xt_fehlertext,
             _order_side=_field(side), _order_type=_field(typ),
             _order_quantity=_field(quantity), _order_price=_field(price),
             update_idletasks=lambda: None, after=lambda ms, cb: cb())
@@ -37,6 +39,7 @@ class TestOrder(unittest.TestCase):
             app.wm = SimpleNamespace(verify_password=lambda pw: pw == "richtig")
         app._order_status = SimpleNamespace(
             configure=lambda text, text_color: setattr(app, "status", text))
+        app.xt.neue_kennung.return_value = "k1"
         app.xt.place_limit_order.return_value = {"order_id": "7"}
         app.xt.place_market_order.return_value = {"order_id": "8"}
         thread = lambda target, daemon: SimpleNamespace(start=target)
@@ -49,7 +52,7 @@ class TestOrder(unittest.TestCase):
 
     def test_confirmed_limit_order(self):
         sent, dialog, status = self._place()
-        self.assertEqual(sent, [mock.call("buy", 0.02, 100.0)])
+        self.assertEqual(sent, [mock.call("buy", 0.02, 100.0, client_order_id="k1")])
         shown = dialog.call_args.kwargs
         self.assertIn("100 DOI KAUFEN", shown["detail"])
         self.assertIn("0,02 USDT", shown["message"])
@@ -58,7 +61,7 @@ class TestOrder(unittest.TestCase):
 
     def test_confirmed_market_sell(self):
         sent, dialog, _ = self._place(side="Verkaufen", typ="Markt", price="")
-        self.assertEqual(sent, [mock.call("sell", 100.0)])
+        self.assertEqual(sent, [mock.call("sell", 100.0, client_order_id="k1")])
         self.assertIn("100 DOI VERKAUFEN", dialog.call_args.kwargs["detail"])
 
     def test_nothing_is_sent_without_valid_confirmation(self):
@@ -81,7 +84,7 @@ class TestOrder(unittest.TestCase):
 class TestDailyLimit(unittest.TestCase):
     def _check(self, chain, amount, price, limit=100, answer=False):
         """Gibt (Ergebnis, angezeigte Texte) zurueck. Keine Texte = kein Dialog."""
-        app = SimpleNamespace(_price_doi=price, _daily_limit_eur=limit,
+        app = SimpleNamespace(_price_doi=price, _preis_alt=0, _daily_limit_eur=limit,
                               _get_today_sent_eur=lambda: 10.0)
         app._estimate_eur_value = lambda a, c: WalletApp._estimate_eur_value(app, a, c)
         app._rueckfrage = mock.Mock(return_value=answer)

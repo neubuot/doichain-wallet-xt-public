@@ -4,9 +4,9 @@
 
 **Multi-Chain Desktop Wallet für Doichain (DOI), Tron (TRX), USDT TRC-20 mit XT.com Exchange-Integration.**
 
-![Version](https://img.shields.io/badge/version-1.0.0-blue)
+![Version](https://img.shields.io/badge/version-0.9.15-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Python](https://img.shields.io/badge/python-3.10+-yellow)
+![Python](https://img.shields.io/badge/python-3.11+-yellow)
 
 ---
 
@@ -28,7 +28,7 @@
 
 ### Voraussetzungen
 
-- Python 3.10 oder höher
+- Python 3.11 oder höher
 - Windows 10/11 (für EXE) oder Linux/macOS
 
 ### Schnellstart
@@ -60,11 +60,11 @@ python wallet_app.py
 build_exe.bat
 
 # Oder manuell:
-pip install pyinstaller
-pyinstaller wallet_gui.spec --clean --noconfirm
+python -m pip install --require-hashes --only-binary :all: -r requirements-lock.txt
+python -m PyInstaller wallet_gui.spec --clean --noconfirm
 ```
 
-Die EXE wird erstellt unter: `dist/DoichainWalletXT.exe`
+Die EXE wird erstellt unter: `dist/DOI-Wallet-iX.exe`
 
 ---
 
@@ -94,6 +94,7 @@ doichain-wallet-xt-public/
 ├── wallet_gui.spec         # PyInstaller Build-Config
 ├── build_exe.bat           # Windows Build-Script
 ├── requirements.txt        # Python-Abhängigkeiten
+├── requirements-lock.txt   # geprüfte Versionen für die EXE
 ├── config/
 │   └── config.yaml         # API-Keys (nicht im Repo)
 ├── assets/                 # Programmsymbol
@@ -116,7 +117,7 @@ doichain-wallet-xt-public/
 ## 🔐 Sicherheit
 
 - **AES-256-GCM** Verschlüsselung der Wallet-Datei
-- **scrypt** Key Derivation (N=2¹⁸, r=8, p=1)
+- **scrypt** Key Derivation (N=2²⁰, r=8, p=1)
 - **BIP-39** standardkonforme Seed-Phrase (24 Wörter)
 - **Kein Klartext** – Private Keys werden niemals unverschlüsselt gespeichert
 - **Lokale Speicherung** – Keine Cloud, kein Tracking

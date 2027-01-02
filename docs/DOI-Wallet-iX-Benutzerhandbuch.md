@@ -1,6 +1,6 @@
 # DOI-Wallet-iX – Benutzerhandbuch
 
-**Version 0.9.14 (Beta)**
+**Version 0.9.15 (Beta)**
 
 Multi-Chain Desktop Wallet für DOI, TRX, USDT, ETH und wDOI mit XT.com
 Börsenanbindung, bis zu 10 Wallets, Transaktions-Notizen, Tageslimit und
@@ -72,7 +72,7 @@ Abschnitt 10.1).
 
 ### 2.2 Aus Quellcode
 
-Python 3.10+:
+Python 3.11+:
 
 ```
 pip install -r requirements.txt
@@ -159,8 +159,9 @@ Ein gelber Hinweis nennt die betroffene Währung. Bitte Netzwerk prüfen und
 2. Empfängeradresse eingeben oder mit „Einfügen" aus der Zwischenablage holen.
    Ob die Adresse gültig ist, sehen Sie sofort.
 3. Betrag eingeben. Das Wallet zeigt den ungefähren Wert in USDT.
-4. „Prüfen und senden" öffnet die Bestätigung mit der vollständigen Adresse.
-   Erst mit dem Wallet-Passwort geht die Sendung hinaus.
+4. „Prüfen und senden" berechnet die Netzwerkgebühr und öffnet die Bestätigung
+   mit Gebühr und vollständiger Adresse. Erst mit dem Wallet-Passwort geht die
+   Sendung hinaus.
 
 ### 6.1 Sicherheits-Prüfungen beim Senden
 
@@ -170,17 +171,24 @@ Beim Senden werden automatisch folgende Prüfungen durchgeführt:
   bei DOI ausschließlich Doichain-Adressen akzeptiert – Adressen fremder
   Netzwerke (z. B. versehentlich eingefügte Bitcoin-Adressen) werden
   abgelehnt. Das schützt vor unwiederbringlichem Geldverlust.
+- **Gesperrte Empfänger (seit v0.9.15):** Die Nulladresse und die Verträge von
+  wDOI und USDT selbst nimmt das Wallet nicht an, dort wäre das Geld verloren.
+  Dasselbe gilt für DOI-Adressen neuerer Art (`dc1p…`), die das Netz noch nicht
+  schützt. Ist der Empfänger ein anderer Vertrag, erscheint ein Hinweis.
+- **Gebühr vor dem Senden (seit v0.9.15):** Die Bestätigung zeigt die Gebühr und
+  die Obergrenze. Ist sie ungewöhnlich hoch, fragt das Wallet vorher nach.
+  Steigt sie bis zum Senden über die Obergrenze, geht nichts hinaus.
+- **Eigene Prüfung der Eingänge (DOI, seit v0.9.15):** Das Wallet rechnet die
+  Beträge, die es ausgibt, selbst nach und verlässt sich nicht auf den Server.
 - **Saldo-Prüfung:** Prüft, ob genügend Guthaben vorhanden ist.
 - **Vollständige Adresse (seit v0.9.11):** Bestätigung und Bedenkzeit zeigen
   die ganze Empfängeradresse in Viererblöcken. Bitte vollständig vergleichen.
 - **Tageslimit:** Warnung, falls das EUR-Tageslimit überschritten wird.
   Seit v0.9.7 wird das Limit nur noch durch tatsächlich erfolgreiche
   Transaktionen verbraucht – abgebrochene oder fehlgeschlagene Sendungen
-  zählen nicht mehr.
-- **Passwort-Bestätigung:** Das Wallet-Passwort wird wirklich gegen die
-  verschlüsselte Wallet-Datei geprüft (seit v0.9.7). Ein falsches Passwort
-  führt zu „Falsches Passwort". Die Prüfung dauert ein bis zwei
-  Sekunden – das ist beabsichtigt (starke Schlüsselableitung).
+  zählen nicht mehr. Sendungen ohne Bestätigung vom Netz zählen mit.
+- **Passwort-Bestätigung:** Das Passwort muss zum geöffneten Wallet gehören. Ein
+  falsches führt zu „Falsches Passwort".
 - **Bedenkzeit:** Countdown mit Abbruch-Möglichkeit (falls eingeschaltet).
 - **Keine Doppelsendung:** Solange eine Sendung läuft, startet keine zweite.
 - **Transaktions-Verifikation (Tron, seit v0.9.7):** Vor dem Signieren wird
@@ -196,6 +204,11 @@ keine falschen Erfolgsmeldungen mehr: „Gesendet" erscheint nur, wenn die
 Transaktion tatsächlich an das Netzwerk übergeben wurde. Danach lässt sich die
 Transaktions-ID kopieren, und die Felder sind wieder leer.
 
+**„Keine Bestätigung vom Netz" (seit v0.9.15):** Die Verbindung brach ab, nachdem
+die Sendung unterwegs war. Sie kann angekommen sein. Bitte nicht noch einmal
+senden, sondern die Transaktionsliste prüfen. Die Transaktions-ID lässt sich
+kopieren, und das Tageslimit zählt die Sendung mit.
+
 Bei TronGrid-Rate-Limits (Fehler 429) versucht das Wallet den Versand
 automatisch bis zu dreimal erneut. Tritt der Fehler dauerhaft auf, hilft ein
 kostenloser TronGrid-API-Key (siehe Abschnitt 10.1).
@@ -208,9 +221,9 @@ Währung wählen, dann erscheint die passende Adresse mit QR-Code und einem
 Hinweis, was an diese Adresse gesendet werden darf. „Adresse kopieren" legt sie
 in die Zwischenablage. USDT kommen nur über das Netzwerk Tron (TRC-20) an.
 
-Bei DOI entsteht bei jedem Aufruf der Seite eine frische Adresse, „Neue
-Adresse" erzeugt eine weitere. Das schützt die Privatsphäre. Alle früheren
-Adressen bleiben dauerhaft gültig.
+Bei DOI bleibt die Adresse stehen, bis darauf etwas eingegangen ist, dann
+erscheint eine neue. „Neue Adresse" erzeugt jederzeit eine weitere. Das schützt
+die Privatsphäre. Alle früheren Adressen bleiben dauerhaft gültig.
 
 ---
 
@@ -229,6 +242,11 @@ Liste. Die vollständige Historie liefert der Export (Abschnitt 8.4).
 
 Jede Zeile zeigt den Stand: „Wartet auf Bestätigung" (gelb), die Zahl der
 Bestätigungen oder „Bestätigt". Wartende Transaktionen stehen oben.
+
+Eine gescheiterte ETH- oder wDOI-Sendung bleibt als „gescheitert" in der Liste
+stehen, und das Wallet meldet sie einmal. Fehlt der Betrag einer DOI-Buchung, weil
+der Server nicht antwortet, steht dort „–", und oben erscheint „Liste
+unvollständig".
 
 Eine noch wartende ETH- oder wDOI-Sendung fehlt nach einem Neustart des Wallets,
 bis sie bestätigt ist.
@@ -312,13 +330,15 @@ drücken.
   limitiert; es kann zu „429 Too Many Requests"-Fehlern kommen. Ein
   kostenloser Key ist auf <https://www.trongrid.io> erhältlich (Account →
   API Keys).
-- **Alternative – Umgebungsvariablen (seit v0.9.7):** Statt der Eingabe in
-  der Config können die Keys auch über die Umgebungsvariablen `XT_API_KEY`,
-  `XT_API_SECRET` und `TRONGRID_API_KEY` gesetzt werden. Diese haben Vorrang
-  vor der `config.yaml`.
 
 Die Keys werden in `config/config.yaml` gespeichert. Diese Datei wird niemals
-mit dem Programm ausgeliefert und sollte nicht weitergegeben werden.
+mit dem Programm ausgeliefert und sollte nicht weitergegeben werden. Das
+XT.com-API-Secret steht darin seit v0.9.15 verschlüsselt, lesbar nur mit Ihrem
+Windows-Konto auf diesem PC. Nach einem Umzug geben Sie es neu ein.
+
+Lässt sich die Datei nicht lesen, etwa wegen eines Tippfehlers, meldet das Wallet
+das beim Start und verändert sie nicht. Bis zur Korrektur sind Tageslimit,
+Bedenkzeit und API-Schlüssel nicht aktiv.
 
 ### 10.2 Sicherheits-Einstellungen
 
@@ -326,8 +346,9 @@ mit dem Programm ausgeliefert und sollte nicht weitergegeben werden.
 Legen Sie ein tägliches Sendelimit fest. Bei Überschreitung erscheint eine
 Warnung mit dem heutigen Gesamtbetrag. Sie können trotzdem senden, müssen
 aber ausdrücklich bestätigen. Wert 0 = kein Limit. Nur erfolgreich gesendete
-Transaktionen zählen gegen das Limit. Ist der DOI-Kurs nicht geladen, warnt das
-Wallet, weil es den Wert nicht berechnen kann (seit v0.9.11).
+Transaktionen zählen gegen das Limit, auch solche ohne Bestätigung vom Netz. Ist der DOI-Kurs nicht geladen, warnt das
+Wallet, weil es den Wert nicht berechnen kann (seit v0.9.11). Ist der Kurs
+älter als einen Tag, rechnet das Limit trotzdem damit und nennt das Datum.
 
 **Bedenkzeit (Sekunden):**
 Wählen Sie 10, 30 oder 60 Sekunden. Nach dem Bestätigen einer Transaktion
@@ -352,8 +373,7 @@ bleibt dabei bedienbar.
 
 ### 10.4 Seed-Wörter anzeigen
 
-Zeigt die Seed-Wörter nach Eingabe des Passworts. Das Passwort wird dabei
-durch echte Entschlüsselung der Wallet-Datei verifiziert (seit v0.9.7).
+Zeigt die Seed-Wörter nach Eingabe des Passworts.
 
 ---
 
@@ -362,10 +382,11 @@ durch echte Entschlüsselung der Wallet-Datei verifiziert (seit v0.9.7).
 - **Seed-Phrase:** Offline auf Papier aufbewahren. Bei mehreren Wallets hat
   jedes eine eigene Seed-Phrase.
 - **Wallet-Dateien:** Regelmäßig alle `.dat`-Dateien sichern. Verschlüsselung:
-  AES-256-GCM mit scrypt-Schlüsselableitung. Seit v0.9.7 werden die Dateien
-  mit restriktiven Zugriffsrechten angelegt.
-- **API-Keys:** `config/config.yaml` enthält Ihre Keys im Klartext – nicht
-  weitergeben, nicht in Cloud-Backups mit Dritten teilen.
+  AES-256-GCM mit scrypt-Schlüsselableitung. Auf einem gemeinsam benutzten PC
+  können andere Benutzer die Dateien unter Umständen kopieren, deshalb ist ein
+  langes Passwort wichtig.
+- **API-Keys:** In `config/config.yaml` ist nur das XT.com-API-Secret
+  verschlüsselt, die übrigen Schlüssel sind lesbar. Nicht weitergeben.
 
 **WARNUNG:** Beta-Software. Nur kleine Beträge!
 
@@ -392,6 +413,37 @@ durch echte Entschlüsselung der Wallet-Datei verifiziert (seit v0.9.7).
 ---
 
 ## 13. Changelog
+
+### v0.9.15 – Sicherer senden
+
+Ergebnis einer vollständigen Prüfung des Programms. Ein Update wird empfohlen.
+
+- **Senden (wichtig):** DOI-, TRX- und USDT-Sendungen werden vor der Unterschrift
+  strenger geprüft. Antworten der Server werden nachgerechnet, nicht geglaubt.
+- **Keine doppelte Zahlung:** Bricht die Verbindung beim Senden ab, sagt das
+  Wallet, dass die Sendung angekommen sein kann, und schickt sie nicht ein zweites
+  Mal. Das gilt auch für Orders bei XT.com.
+- **Gebühr vor dem Senden**, mit Obergrenze und Rückfrage bei ungewöhnlich hohen
+  Gebühren.
+- Empfänger, bei denen Geld sicher verloren wäre, werden abgelehnt.
+- DOI-Sendungen benutzen zuerst bestätigtes Guthaben und nie fremde unbestätigte
+  Eingänge.
+- **Guthaben finden:** Nach dem Wiederherstellen aus Seed-Wörtern läuft die
+  Tiefensuche von selbst im Hintergrund. Eine abgebrochene Suche wird nachgeholt.
+- **Empfangen:** Die DOI-Adresse wechselt erst, wenn etwas eingegangen ist.
+- **Transaktionen:** Gescheiterte ETH- und wDOI-Sendungen bleiben sichtbar. Fehlt
+  ein Betrag, steht dort „–" statt einer falschen Zahl. Der Export lässt keine
+  Buchungen mehr weg, die sich nur im Ereignis unterscheiden.
+- **Börse:** Alte Kurse sind mit Datum gekennzeichnet und zählen nicht zum
+  Gesamtwert. „Alle stornieren" prüft, ob wirklich alles storniert ist.
+- **Einstellungen:** Mit dem Windows-Editor gespeicherte Dateien werden gelesen.
+  Eine unlesbare Datei wird gemeldet und nie überschrieben. Das XT.com-API-Secret
+  wird verschlüsselt abgelegt.
+- Kein Speichern über eine fremde Wallet-Datei, auch nicht in der Konsole.
+- Beim schnellen Wechsel zwischen Wallets gehen keine frischen Salden verloren.
+- Die Seiten Börse und Einstellungen bauen sich schneller auf.
+- Aktuelle Bibliotheken, der EXE-Bau ist auf geprüfte Versionen festgelegt.
+- Neue Tests (`tests/test_v0915_*.py`).
 
 ### v0.9.14 – Neue wDOI- und ETH-Buchungen erscheinen sofort
 

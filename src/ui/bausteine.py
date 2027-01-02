@@ -382,7 +382,7 @@ class UmsatzListe(ctk.CTkFrame):
         x = int(58 * s)
         unter = tx.get("kurz", "")
         c.create_text(x, mitte + int(3 * s), anchor="nw", tags=t, font=self._schriften["klein"],
-                      text=unter, fill=COLOR_WARNING if tx.get("offen") else COLOR_TEXT_DIM)
+                      text=unter, fill=COLOR_WARNING if tx.get("offen") or tx.get("fehlschlag") else COLOR_TEXT_DIM)
         notiz = tx.get("notiz")
         if notiz:
             x += self._mass.measure(unter) + int(10 * s)

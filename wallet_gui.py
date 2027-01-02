@@ -61,18 +61,20 @@ def _lade_kern():
     Beim Programmstart laeuft das neben der Oberflaeche her (_kern_im_hintergrund),
     beim Import als Modul sofort.
     """
-    global WalletManager, XTClient, tx_export, _verify_wordlist
+    global WalletManager, XTClient, OrderUnklar, VersandUnklar, tx_export, _verify_wordlist
+    global empfaenger_gesperrt
     global validate_tron_address, validate_doi_address, validate_eth_address
     from src.wallet.tron_crypto import validate_tron_address
     from src.wallet.crypto_utils import validate_address as validate_doi_address
     from src.wallet.eth_wallet import validate_eth_address
     from src.wallet.bip39_wordlist import verify_wordlist as _verify_wordlist
     try:
-        from src.exchange.xt_client import XTClient
+        from src.exchange.xt_client import OrderUnklar, XTClient
     except ImportError:
         XTClient = None
     from src.utils import tx_export
-    from src.wallet.wallet_manager import WalletManager
+    from src.wallet.fehler import VersandUnklar
+    from src.wallet.wallet_manager import WalletManager, empfaenger_gesperrt
 
 
 def _kern_im_hintergrund():
@@ -110,6 +112,7 @@ def ensure_persistent_ca_bundle() -> Optional[str]:
     if not getattr(sys, "frozen", False):
         return None
     try:
+        import filecmp
         import shutil
         import certifi
         src = certifi.where()
@@ -117,8 +120,11 @@ def ensure_persistent_ca_bundle() -> Optional[str]:
         target_dir = Path(base) / APP_NAME
         target_dir.mkdir(parents=True, exist_ok=True)
         target = target_dir / "cacert.pem"
-        if (not target.exists()) or target.stat().st_size != os.path.getsize(src):
-            shutil.copyfile(src, target)
+        # Nach Inhalt vergleichen: gleich grosse Buendel koennen sich unterscheiden
+        if not (target.exists() and filecmp.cmp(src, target, shallow=False)):
+            neu = target.with_suffix(f".{os.getpid()}.tmp")
+            shutil.copyfile(src, neu)
+            os.replace(neu, target)
         os.environ.setdefault("REQUESTS_CA_BUNDLE", str(target))
         os.environ.setdefault("SSL_CERT_FILE", str(target))
         return str(target)
@@ -144,7 +150,7 @@ def _ca_bundle_path() -> Optional[str]:
 # ──────────────────────────────────────────────
 
 APP_NAME = "DOI-Wallet-iX"
-APP_VERSION = "0.9.14"
+APP_VERSION = "0.9.15"
 COPYRIGHT = "© 2026 Ottmar Neuburger, WEBanizer AG"
 LICENSE_INFO = "Open Source – MIT License"
 GITHUB_URL = "https://github.com/neubuot/doichain-wallet-xt-public"
@@ -184,35 +190,32 @@ def free_wallet_path(preferred: str, reserved=()) -> str:
     return f"wallet-{n}.dat"
 
 
+# Text, wenn eine vorhandene config.yaml nicht lesbar ist. Sie wird dann nie überschrieben.
+_konfig_fehler = ""
+
+
 def load_config():
-    """Lädt config.yaml (fehlertolerant)."""
+    """Lädt config.yaml. Eine unlesbare Datei gilt als leer und wird gemeldet."""
+    global _konfig_fehler
+    from src.utils.config import KonfigFehler, lese_datei
     try:
-        config_path = _config_path()
-        logger.debug(f"load_config → {config_path} (exists={config_path.exists()})")
-        if config_path.exists():
-            import yaml
-            with open(config_path, "r") as f:
-                data = yaml.safe_load(f) or {}
-            logger.debug(f"load_config OK, keys={list(data.keys())}")
-            return data
-    except Exception as e:
-        logger.debug(f"load_config FEHLER: {e}")
+        config = lese_datei(_config_path())
+        _konfig_fehler = ""
+        return config
+    except KonfigFehler as e:
+        logger.warning("Einstellungen nicht lesbar: %s", e)
+        _konfig_fehler = str(e)
     return {}
 
 
 def save_config(config: dict):
     """Speichert config.yaml."""
+    from src.utils.config import schreibe_datei
     try:
-        config_path = _config_path()
-        config_path.parent.mkdir(exist_ok=True)
-        logger.debug(f"save_config → {config_path}")
-        import yaml
-        with open(config_path, "w") as f:
-            yaml.dump(config, f, default_flow_style=False)
-        logger.debug(f"save_config OK")
+        schreibe_datei(_config_path(), config)
         return True
     except Exception as e:
-        logger.debug(f"save_config FEHLER: {e}")
+        logger.warning("Einstellungen nicht gespeichert: %s", e)
         return False
 
 
@@ -623,6 +626,7 @@ class WalletApp(RuhigesFenster, ctk.CTk):
         self._bal_status = {}
         self._doi_connected = False
         self._price_doi = 0.0
+        self._preis_alt = 0  # Zeitpunkt des Kurses, wenn er veraltet ist, sonst 0
 
         # Multi-Wallet Slots
         self._wallet_slots = []
@@ -634,7 +638,7 @@ class WalletApp(RuhigesFenster, ctk.CTk):
                 "balances": {"doi": 0, "trx": 0, "usdt": 0, "eth": 0, "wdoi": 0},
                 "bal_status": {},
                 "doi_connected": False,
-                "price_doi": 0.0,
+                "price_doi": 0.0, "preis_alt": 0,
                 "dat_file": None,
                 "loaded": False, "was_loaded": False, "hist_data": {},
             })
@@ -661,7 +665,12 @@ class WalletApp(RuhigesFenster, ctk.CTk):
         # Sauberes Beenden: Worker duerfen nach Fenster-Schliessen kein
         # self.after() mehr aufrufen; laufende Sends werden abgefragt.
         self._closing = False
-        self._send_in_progress = False
+        self._send_in_progress = self._send_vorbereitung = False
+        self._order_unklar = {}        # Orders ohne Antwort: {Angaben: Kennung}
+        self._order_laeuft = False
+        self._verbucht = set()         # Transaktions-IDs, die im Tageslimit stehen
+        self._konfig_gemeldet = False
+        self._xt_ruht = False          # XT.com führt das Handelspaar nicht
         self._export_running = False   # v0.9.8: Export laeuft (Worker-Thread)
 
         # Verzoegerter Einzelklick auf Wallet-Tabs (Doppelklick = Umbenennen)
@@ -930,14 +939,16 @@ class WalletApp(RuhigesFenster, ctk.CTk):
             self._refresh_history_async(force=True)
 
     def _save_slot_state(self, index):
-        """Speichert den aktuellen State in einen Slot."""
+        """
+        Speichert den aktuellen State in einen Slot.
+
+        Salden, Status, Verbindung und Kurs stehen dort schon: Alle Abrufe schreiben
+        zuerst in den Slot. Ein Zurueckschreiben ersetzte neuere Werte durch die
+        angezeigten und trennte laufende Abrufe von ihrem Ziel.
+        """
         slot = self._wallet_slots[index]
         slot["wm"] = self.wm
         slot["xt"] = self.xt
-        slot["balances"] = self._balances.copy()
-        slot["bal_status"] = dict(self._bal_status)
-        slot["doi_connected"] = self._doi_connected
-        slot["price_doi"] = self._price_doi
         if "_incomplete" in self._hist_data:
             # Nur fertig geladene Listen: Der Export verwendet sie weiter
             slot["hist_data"] = self._hist_data.copy()
@@ -950,7 +961,7 @@ class WalletApp(RuhigesFenster, ctk.CTk):
         self._balances = slot["balances"].copy()
         self._bal_status = dict(slot.get("bal_status", {}))
         self._doi_connected = slot["doi_connected"]
-        self._price_doi = slot["price_doi"]
+        self._kurs_uebernehmen(slot)
         self._hist_data = slot.get("hist_data", {}).copy()
 
         self._zeige_verbindung()
@@ -991,7 +1002,7 @@ class WalletApp(RuhigesFenster, ctk.CTk):
         slot = self._wallet_slots[index]
         slot.update(wm=wm, dat_file=dat_file, loaded=True, hist_data={}, bal_status={},
                     balances={"doi": 0, "trx": 0, "usdt": 0, "eth": 0, "wdoi": 0},
-                    doi_connected=False, price_doi=0.0)
+                    doi_connected=False, price_doi=0.0, preis_alt=0)
         if XTClient:
             xt_conf = load_config().get("xt_com", {})
             slot["xt"] = XTClient(api_key=xt_conf.get("api_key", ""),
@@ -1006,6 +1017,19 @@ class WalletApp(RuhigesFenster, ctk.CTk):
         self._update_addresses()
         self._update_receive_page()
         self._refresh_dashboard()
+        if not self._konfig_gemeldet:
+            self._konfig_gemeldet = True
+            self.after(400, self._konfig_pruefen)
+
+    def _konfig_pruefen(self):
+        """Unlesbare Einstellungen melden, ein noch lesbares XT-Secret verschlüsseln."""
+        from src.utils.config import geheimnis_lesbar
+        config = load_config()
+        if _konfig_fehler:
+            self._show_error(f"{_konfig_fehler}\n\nTageslimit, Bedenkzeit und API-Schlüssel sind "
+                             "deshalb nicht aktiv. Die Datei bleibt unverändert, bis sie berichtigt ist.")
+        elif geheimnis_lesbar(_config_path()):
+            save_config(config)
 
     def _new_wallet_path(self, index):
         """Freier Dateiname fuer ein neues Wallet in diesem Slot."""
@@ -1140,6 +1164,10 @@ class WalletApp(RuhigesFenster, ctk.CTk):
         if page_id not in self._pages:
             page = tk.Frame(self.content, bg=COLOR_BG)
             self._pages[page_id] = page
+            # Erst die endgueltige Breite, dann der Inhalt: Sonst tasten sich umbrechende
+            # Texte Schritt fuer Schritt heran und ordnen die Seite jedes Mal neu an.
+            self._felder[page_id] = []
+            self._seite_verdecken(page_id)
             getattr(self, f"_create_{page_id}_page")(page)
             # Felder, die mit der Tabulatortaste erreichbar sind
             offen, felder = [page], []
@@ -1298,8 +1326,7 @@ class WalletApp(RuhigesFenster, ctk.CTk):
         elif page_id == "exchange":
             self._refresh_exchange()
         elif page_id == "receive":
-            # v0.9.6: jeder Tab-Aufruf erzeugt eine neue DOI-Empfangsadresse
-            self._update_receive_page(generate_new=True)
+            self._update_receive_page()
         elif page_id == "history":
             # v0.9.6: jeder Tab-Aufruf triggert frischen Fetch (war: nur bei leerem Cache)
             self._refresh_history_async()
@@ -1471,7 +1498,7 @@ class WalletApp(RuhigesFenster, ctk.CTk):
         self._send_addr.pack(side="left", fill="x", expand=True)
         knopf(zeile, "Einfügen", self._adresse_einfuegen, "neben", "einfuegen", 42,
               width=112).pack(side="left", padx=(8, 0))
-        self._send_addr_info = text(form, "", 12, farbe=COLOR_TEXT_DIM, height=20)
+        self._send_addr_info = text(form, "", 12, farbe=COLOR_TEXT_DIM, height=20, umbruch=True)
         self._send_addr_info.pack(fill="x", padx=18, pady=(2, 0))
 
         text(form, "Betrag", 13, True).pack(fill="x", padx=18, pady=(6, 2))
@@ -1526,6 +1553,8 @@ class WalletApp(RuhigesFenster, ctk.CTk):
         addr = self._send_addr.get().strip()
         if not addr:
             self._send_addr_info.configure(text="")
+        elif self._adresse_gueltig(chain, addr) and empfaenger_gesperrt(chain, addr):
+            self._send_addr_info.configure(text=empfaenger_gesperrt(chain, addr), text_color=COLOR_WARNING)
         elif self._adresse_gueltig(chain, addr):
             self._send_addr_info.configure(text=f"{OK} Gültige Adresse für {chain}",
                                            text_color=COLOR_SUCCESS)
@@ -1566,8 +1595,8 @@ class WalletApp(RuhigesFenster, ctk.CTk):
     _EMPFANG = {
         # Auswahl: (Schluessel, Waehrungen, Netzwerk, Warnung)
         "DOI": ("doi", "DOI", "Doichain",
-                "Nur DOI an diese Adresse senden. Bei jedem Aufruf erscheint eine neue Adresse, "
-                "das schützt deine Privatsphäre. Alle früheren bleiben gültig."),
+                "Nur DOI an diese Adresse senden. Sobald darauf etwas eingegangen ist, erscheint hier "
+                "eine neue, das schützt deine Privatsphäre. Alle früheren bleiben gültig."),
         "TRX und USDT": ("tron", "TRX und USDT", "Tron (TRC-20)",
                          "USDT nur über das Netzwerk Tron (TRC-20) schicken lassen. Über ein "
                          "anderes Netzwerk gesendete USDT kommen hier nicht an."),
@@ -1610,12 +1639,17 @@ class WalletApp(RuhigesFenster, ctk.CTk):
         adressen = self.wm.primary_addresses
         self._recv_adressen = {c: adressen.get(c, "–") for c in ("doi", "tron", "eth")}
         self._recv_doi_index = 0  # Standard-Adresse ist Index 0
-        if generate_new and self.wm.doi:
+        # Nur vergeben, wenn die Seite zu sehen ist: Jede vergebene Adresse wird beobachtet
+        if self.wm.doi and self._current_page == "receive":
             try:
-                self._recv_adressen["doi"] = self.wm.doi.get_new_receive_address()
-                self._recv_doi_index = self.wm.doi._receive_index - 1
+                doi = self.wm.doi
+                vorher = doi.get_state()
+                if generate_new:
+                    doi.get_new_receive_address()
+                self._recv_adressen["doi"], self._recv_doi_index = doi.empfangsadresse()
                 # Index persistieren, damit Restart nichts verliert
-                self.wm.save_state()
+                if doi.get_state() != vorher:
+                    self.wm.save_state()
             except Exception as e:
                 logger.warning("Neue DOI-Adresse nicht gespeichert: %s", e)
         if "receive" in self._pages:
@@ -1774,8 +1808,11 @@ class WalletApp(RuhigesFenster, ctk.CTk):
                     wm, full=False, status_cb=_status_cb, chain_cb=_chain_cb))
                 # Teilliste mit den zuletzt geladenen Eintraegen ergaenzen
                 for chain in map(str.lower, data["_incomplete"]):
-                    known = {t.get("hash") for t in data.get(chain, [])}
-                    data[chain] = data.get(chain, []) + [
+                    bekannt = {t.get("hash"): t for t in old.get(chain, []) if not t.get("luecke")}
+                    data[chain] = [bekannt.get(t.get("hash"), t) if t.get("luecke") else t
+                                   for t in data.get(chain, [])]
+                    known = {t.get("hash") for t in data[chain]}
+                    data[chain] += [
                         t for t in old.get(chain, []) if t.get("hash") not in known]
         except Exception as e:
             logger.error("Transaktionen konnten nicht geladen werden: %s", e, exc_info=True)
@@ -1796,6 +1833,11 @@ class WalletApp(RuhigesFenster, ctk.CTk):
             self._render_history(keep_scroll=True)
 
         self._safe_after(0, _apply)
+        if getattr(wm, "eth", None):
+            for tx in wm.eth.neue_fehlschlaege():
+                self._safe_after(0, lambda t=tx: self._show_error(
+                    f"Deine Sendung über {zahl_genau(t['value'])} {t['symbol']} ist nicht angekommen. "
+                    f"{t['fehlschlag']}. Eine Netzwerkgebühr kann trotzdem angefallen sein."))
 
     # Anzeige-Limits (v0.9.8: 200 statt 20 – TronGrid liefert je Seite bis zu
     # 200; bei 20 fehlten aeltere Buchungen bzw. TRX-Transfers, wenn die
@@ -1849,8 +1891,6 @@ class WalletApp(RuhigesFenster, ctk.CTk):
             raw_list = wm.doi.get_history()
             if not isinstance(raw_list, list):
                 raise ValueError("keine DOI-History erhalten")
-            if not getattr(wm.doi, "last_history_complete", True):
-                incomplete.append("DOI")
             try:
                 self._block_heights["doi"] = wm.doi.electrum.get_tip()["height"]
             except Exception as e:
@@ -1858,6 +1898,9 @@ class WalletApp(RuhigesFenster, ctk.CTk):
             _say(f"⏳ Lade DOI-Beträge ({len(raw_list)} TXs)...")
             txs = self._enrich_doi_history(
                 wm, raw_list, max_txs=None if full else self.HISTORY_DISPLAY_LIMIT)
+
+            if not getattr(wm.doi, "last_history_complete", True) or any(t.get("luecke") for t in txs):
+                incomplete.append("DOI")
 
             # Reconcile: TXs ohne ermittelten Betrag als Platzhalter behalten
             known = {t.get("hash") or t.get("tx_hash", "") for t in txs}
@@ -1893,148 +1936,70 @@ class WalletApp(RuhigesFenster, ctk.CTk):
         Reichert DOI-Transaktionen mit Beträgen an via ElectrumX get_transaction.
 
         Für jede TX wird die volle Transaktion geladen und der Netto-Betrag
-        für unsere Wallet-Adressen berechnet (Outputs - Inputs).
+        für unsere Wallet-Adressen berechnet (Outputs - Inputs). Fehlt dafür
+        etwas, bleibt der Betrag offen ("luecke"): Ein halb gerechneter Betrag
+        sähe aus wie ein Eingang, obwohl es eine Zahlung war.
         """
-        if not wm or not wm.doi:
-            logger.debug("DOI-Enrich: wm.doi nicht verfügbar")
-            return raw_history
-
-        # ── TX-Fetch-Funktion ermitteln ──
-        tx_fetch_fn = self._find_doi_tx_fetch(wm)
-        if not tx_fetch_fn:
-            return raw_history
-
-        # ── Alle Wallet-Adressen sammeln ──
+        fetch = self._find_doi_tx_fetch(wm)
         our_addrs = self._collect_doi_addresses(wm, raw_history)
-        if not our_addrs:
-            logger.debug("DOI-Enrich: Keine Wallet-Adressen gefunden")
-            return raw_history
+        if not fetch or not our_addrs:
+            return [{**e, "luecke": True} for e in raw_history]
 
-        logger.debug(f"DOI-Enrich: {len(our_addrs)} Adressen, {len(raw_history)} TXs")
-
-        # ── Test-Aufruf ──
-        test_hash = next(
-            (e.get("tx_hash", e.get("txid", ""))
-             for e in raw_history if e.get("tx_hash", e.get("txid", ""))),
-            None,
-        )
-        if test_hash:
-            try:
-                test_result = tx_fetch_fn(test_hash)
-                if isinstance(test_result, str):
-                    logger.debug("DOI-Enrich: Raw-Hex → verbose nicht unterstützt")
-                    return raw_history
-                elif isinstance(test_result, dict):
-                    keys = list(test_result.keys())[:8]
-                    logger.debug(f"DOI-Enrich: Test OK, Keys: {keys}")
-                else:
-                    logger.debug(f"DOI-Enrich: Unerwarteter Typ: {type(test_result)}")
-                    return raw_history
-            except Exception as e:
-                logger.debug(f"DOI-Enrich: Test fehlgeschlagen: {e}")
-                return raw_history
-
-        # ── Transaktionen laden und anreichern ──
-        sorted_hist = sorted(raw_history, key=lambda x: x.get("height", 0), reverse=True)
         # Persistenter In-Memory-Cache (txid → verbose dict): bestaetigte TXs
         # sind unveraenderlich, der 60s-Auto-Refresh muss sie nicht neu laden.
         tx_cache = self._tx_cache
+        fehler = 0
 
-        def _fetch_cached(txid):
-            cached = tx_cache.get(txid)
-            if cached is not None:
-                return cached
-            fetched = tx_fetch_fn(txid)
-            # Nur bestaetigte TXs cachen (unbestaetigte aendern sich noch,
-            # z.B. bekommen sie spaeter blocktime/Confirmations).
-            if isinstance(fetched, dict) and fetched.get("blocktime"):
-                tx_cache[txid] = fetched
-            return fetched
+        def _laden(txid):
+            nonlocal fehler
+            if txid in tx_cache:
+                return tx_cache[txid]
+            # Bei Verbindungsfehlern einmal wiederholen. Antwortet der Server gar nicht
+            # mehr, nicht bei jeder weiteren Transaktion erneut auf ihn warten.
+            while fehler < 4:
+                try:
+                    tx = fetch(txid)
+                except OSError as e:
+                    logger.debug("DOI-TX %s nicht abrufbar: %s", txid[:16], e)
+                    fehler += 1
+                    if fehler % 2:
+                        continue
+                    break
+                fehler = 0
+                if isinstance(tx, dict) and "vout" in tx:
+                    # Unbestaetigte aendern sich noch (blocktime kommt spaeter)
+                    if tx.get("blocktime"):
+                        tx_cache[txid] = tx
+                    return tx
+                break
+            raise LookupError(f"{txid} nicht abrufbar")
+
+        def _unser(vout):
+            """Betrag eines Ausgangs, wenn er an eine eigene Adresse geht."""
+            spk = vout.get("scriptPubKey", {})
+            adressen = spk.get("addresses") or [spk.get("address")]
+            return float(vout.get("value", 0)) if any(a in our_addrs for a in adressen) else 0.0
 
         enriched = []
-
-        for entry in sorted_hist[:max_txs]:
+        for entry in sorted(raw_history, key=lambda x: x.get("height", 0), reverse=True)[:max_txs]:
             tx_hash = entry.get("tx_hash", entry.get("txid", ""))
-            height = entry.get("height", 0)
             if not tx_hash:
                 continue
-
+            zeile = {"hash": tx_hash, "direction": "unknown", "value": 0, "symbol": "DOI",
+                     "timestamp": 0, "from": "", "to": "", "block": entry.get("height", 0)}
             try:
-                tx_data = _fetch_cached(tx_hash)
-
-                if not tx_data or not isinstance(tx_data, dict):
-                    continue
-
-                # ── Outputs summieren (was an unsere Adressen geht) ──
-                our_output = 0.0
-                for vout in tx_data.get("vout", []):
-                    value = vout.get("value", 0)
-                    spk = vout.get("scriptPubKey", {})
-                    addrs = spk.get("addresses", [])
-                    if not addrs and "address" in spk:
-                        addrs = [spk["address"]]
-                    if any(a in our_addrs for a in addrs):
-                        our_output += float(value)
-
-                # ── Inputs summieren (was von unseren Adressen kommt) ──
-                our_input = 0.0
-                for vin in tx_data.get("vin", []):
-                    prev_txid = vin.get("txid", "")
-                    prev_vout_idx = vin.get("vout", 0)
-                    if not prev_txid:
-                        continue  # Coinbase TX
-
-                    try:
-                        prev_tx = _fetch_cached(prev_txid)
-
-                        if prev_tx and isinstance(prev_tx, dict) and "vout" in prev_tx:
-                            prev_vout = prev_tx["vout"]
-                            if prev_vout_idx < len(prev_vout):
-                                pv = prev_vout[prev_vout_idx]
-                                pv_addrs = pv.get("scriptPubKey", {}).get("addresses", [])
-                                if not pv_addrs:
-                                    pv_addr = pv.get("scriptPubKey", {}).get("address", "")
-                                    pv_addrs = [pv_addr] if pv_addr else []
-                                if any(a in our_addrs for a in pv_addrs):
-                                    our_input += float(pv.get("value", 0))
-                    except Exception as e:
-                        logger.debug(f"DOI-Enrich vin error: {e}")
-
-                # ── Netto-Betrag ──
-                net = our_output - our_input
-                logger.debug(f"DOI TX {tx_hash[:12]}: out={our_output:.8f} in={our_input:.8f} net={net:.8f}")
-
+                tx = _laden(tx_hash)
+                zeile["timestamp"] = tx.get("time", tx.get("blocktime", 0))
+                net = sum(map(_unser, tx["vout"])) - sum(
+                    _unser(_laden(vin["txid"])["vout"][vin.get("vout", 0)])
+                    for vin in tx.get("vin", []) if vin.get("txid"))  # ohne txid: Coinbase
                 if abs(net) < 0.00000001:
                     continue  # Kein relevanter Transfer
-
-                direction = "received" if net > 0 else "sent"
-                timestamp = tx_data.get("time", tx_data.get("blocktime", 0))
-
-                enriched.append({
-                    "hash": tx_hash,
-                    "direction": direction,
-                    "value": abs(net),
-                    "symbol": "DOI",
-                    "timestamp": timestamp,
-                    "from": "",
-                    "to": "",
-                    "block": height,
-                })
-
+                zeile.update(direction="received" if net > 0 else "sent", value=abs(net))
             except Exception as e:
-                logger.debug(f"DOI-Enrich error {tx_hash[:16]}: {e}")
-                enriched.append({
-                    "hash": tx_hash,
-                    "direction": "unknown",
-                    "value": 0,
-                    "symbol": "DOI",
-                    "timestamp": 0,
-                    "from": "",
-                    "to": "",
-                    "block": height,
-                })
-
-        logger.debug(f"DOI-Enrich: {len(enriched)} von {len(raw_history)} angereichert")
+                logger.debug("DOI-Betrag offen bei %s: %s", tx_hash[:16], e)
+                zeile["luecke"] = True
+            enriched.append(zeile)
         return enriched if enriched else raw_history
 
     def _find_doi_tx_fetch(self, wm):
@@ -2288,6 +2253,9 @@ class WalletApp(RuhigesFenster, ctk.CTk):
             if not tx.get("confirmed") and hoehe > 0 and hoehe - block + 1 < 100:
                 n = max(1, hoehe - block + 1)
                 stand = f"{n} Bestätigung" + ("en" if n > 1 else "")
+        fehlschlag = tx.get("fehlschlag")
+        if fehlschlag:
+            stand = fehlschlag
         kurz = stand
         if ts > 0:
             zeit = datetime.fromtimestamp(ts)
@@ -2303,9 +2271,13 @@ class WalletApp(RuhigesFenster, ctk.CTk):
             vorzeichen = {"received": "+", "sent": "−"}.get(richtung, "")
             betrag = f"{vorzeichen}{zahl(value)} {symbol_}"
 
+        if fehlschlag:
+            betrag = f"{zahl(value)} {symbol_}"  # ohne Minus: nichts uebertragen
         return {
-            "titel": {"received": f"{symbol_} empfangen", "sent": f"{symbol_} gesendet"}.get(
-                richtung, f"{symbol_}-Transaktion"),
+            "titel": f"{symbol_}-Sendung gescheitert" if fehlschlag else
+                     f"{tx['note']} in {symbol_}" if tx.get("note") else
+                     {"received": f"{symbol_} empfangen", "sent": f"{symbol_} gesendet"}.get(
+                         richtung, f"{symbol_}-Transaktion"),
             "status": stand, "kurz": kurz, "offen": offen, "betrag": betrag,
             "notiz": self._tx_notes.get(tx.get("hash", "")),
         }
@@ -2580,6 +2552,7 @@ class WalletApp(RuhigesFenster, ctk.CTk):
             page, fg_color="transparent", corner_radius=0, scrollbar_button_color=COLOR_LINE,
             scrollbar_button_hover_color=COLOR_TEXT_DIM)
         scroll.pack(fill="both", expand=True)
+        scroll.update_idletasks()  # Breite uebernehmen, bevor Inhalt dazukommt
         return scroll
 
     def _baue_auftrag(self, k):
@@ -2612,15 +2585,19 @@ class WalletApp(RuhigesFenster, ctk.CTk):
         """Knopf und Gesamtwert an die Eingaben anpassen."""
         limit = self._order_type.get() == "Limit"
         self._order_btn.configure(
-            text="DOI kaufen" if self._order_side.get() == "Kaufen" else "DOI verkaufen")
+            **({"state": "disabled"} if self._xt_ruht else {}), text="DOI kaufen" if self._order_side.get() == "Kaufen" else "DOI verkaufen")
         self._order_price.configure(state="normal" if limit else "disabled")
         try:
             gesamt = zahl_lesen(self._order_quantity.get()) * zahl_lesen(self._order_price.get())
             inhalt = f"Gesamt: {zahl(gesamt, 4)} USDT"
         except ValueError:
             inhalt = "Gesamt: –"
+        if not limit:
+            inhalt = "Zum aktuellen Marktpreis, Erlös vorher nicht bekannt"
+        if self._xt_ruht:
+            inhalt = "XT.com bietet den Handel mit DOI zurzeit nicht an."
         self._order_total.configure(
-            text=inhalt if limit else "Zum aktuellen Marktpreis, Erlös vorher nicht bekannt")
+            text=inhalt, text_color=COLOR_WARNING if self._xt_ruht else COLOR_TEXT_DIM)
 
     def _zeige_boersenkonto(self):
         """Auftrag und Konto nur zeigen, wenn API-Schlüssel hinterlegt sind."""
@@ -2681,7 +2658,8 @@ class WalletApp(RuhigesFenster, ctk.CTk):
         # ── API-Schlüssel ──
         k = karte(scroll, "API-Schlüssel",
                   "Freiwillig. TronGrid macht Abfragen für TRX und USDT zuverlässiger, XT.com brauchst "
-                  "du nur zum Handeln. Die Schlüssel stehen lesbar in config/config.yaml.")
+                  "du nur zum Handeln. Das API-Secret wird für dein Windows-Konto verschlüsselt, nach einem "
+                  "Umzug auf einen anderen PC gibst du es neu ein.")
         k.pack(fill="x", pady=(0, 12))
         eintraege = []
         for name, geheim in (("TronGrid API-Key", False), ("XT.com API-Key", False),
@@ -2731,6 +2709,8 @@ class WalletApp(RuhigesFenster, ctk.CTk):
             self._xt_key_entry.insert(0, xt_key)
         if xt_secret:
             self._xt_secret_entry.insert(0, xt_secret)
+        if config.get("_hinweise"):
+            self._api_status.configure(text=config["_hinweise"][0], text_color=COLOR_WARNING)
 
     def _save_api_keys(self):
         """Speichert API-Keys in config.yaml und aktualisiert Clients."""
@@ -2744,9 +2724,14 @@ class WalletApp(RuhigesFenster, ctk.CTk):
                                     ("xt_com", "api_secret", xt_secret)):
             if wert or (config.get(bereich) or {}).get(name):
                 config[bereich] = {**(config.get(bereich) or {}), name: wert}
+        # Ein Secret von einem anderen PC laesst sich nicht lesen, das Feld ist dann leer
+        if not xt_key and not xt_secret and config.get("xt_com"):
+            config["xt_com"]["api_secret"] = None
 
         if not save_config(config):
-            self._api_status.configure(text="❌ Speichern fehlgeschlagen", text_color=COLOR_ERROR)
+            self._api_status.configure(text="❌ " + (
+                "config.yaml ist nicht lesbar" if _konfig_fehler else "Speichern fehlgeschlagen"),
+                text_color=COLOR_ERROR)
             return
         self._api_status.configure(
             text=f"{OK} Gespeichert, TronGrid gilt ab dem nächsten Start", text_color=COLOR_SUCCESS)
@@ -2839,9 +2824,10 @@ class WalletApp(RuhigesFenster, ctk.CTk):
             self._balances = active["balances"].copy()
             self._bal_status = dict(active.get("bal_status", {}))
             self._doi_connected = active["doi_connected"]
-            self._price_doi = active["price_doi"]
+            self._kurs_uebernehmen(active)
             self._refresh_dashboard()
             self._zeige_verbindung()
+            self._empfang_auffrischen()
 
         def _verlauf():
             if self._current_page == "history":
@@ -2869,6 +2855,53 @@ class WalletApp(RuhigesFenster, ctk.CTk):
                 self._block_hoehen_laden(wm)
                 self._safe_after(0, _verlauf)
             self._safe_after(0, _apply)
+        self._nachsuchen(slots)
+
+    def _nachsuchen(self, slots):
+        """
+        Holt Adresssuchen nach: die Tiefensuche nach dem Wiederherstellen und
+        Suchen, die der Server abgebrochen hat. Läuft erst, wenn alle Salden zu
+        sehen sind, und wartet nach jedem Fehlversuch länger.
+        """
+        offen, pause = [(s, s["wm"]) for s in slots], 30
+        while not self._closing:
+            bleiben = []
+            for slot, wm in offen:
+                if self._closing or slot["wm"] is not wm or not (wm and wm.doi and wm.doi.nachsuche_noetig):
+                    continue
+                neu = False
+                try:
+                    neu = wm.nachsuche()
+                except Exception as e:
+                    logger.debug("Nachsuche gescheitert: %s", e)
+                if wm.doi.nachsuche_noetig:
+                    bleiben.append((slot, wm))
+                if neu or wm.doi.nachsuche_noetig is False:
+                    self._load_balances(wm, slot["balances"], slot.setdefault("bal_status", {}))
+                    slot["doi_connected"] = bool(wm.doi.electrum and wm.doi.electrum.is_connected)
+                    self._safe_after(0, lambda s=slot: self._slot_anzeigen(s))
+            if not bleiben:
+                return
+            offen = bleiben
+            time.sleep(pause)
+            pause = min(pause * 2, 900)
+
+    def _slot_anzeigen(self, slot):
+        """Salden eines Slots zeigen, wenn er gerade der aktive ist."""
+        if slot is not self._wallet_slots[self._active_slot]:
+            return
+        self._balances, self._bal_status = slot["balances"].copy(), dict(slot["bal_status"])
+        self._doi_connected = slot["doi_connected"]
+        self._refresh_dashboard()
+        self._zeige_verbindung()
+        self._empfang_auffrischen()
+        if self._current_page == "history":
+            self._refresh_history_async(force=True)
+
+    def _empfang_auffrischen(self):
+        """Nach der Adresssuche kann die gezeigte Empfangsadresse schon benutzt sein."""
+        if self._current_page == "receive":
+            self._update_receive_page()
 
     def _preis_fuer_alle(self):
         """Holt den DOI-Kurs einmal und setzt ihn bei allen geoeffneten Wallets."""
@@ -2876,12 +2909,21 @@ class WalletApp(RuhigesFenster, ctk.CTk):
         if not xt:
             return
         try:
-            price = xt.get_ticker()["price"]
+            kurs = xt.get_ticker()
         except Exception:
             return
         for s in self._wallet_slots:
             if s["loaded"]:
-                s["price_doi"] = price
+                self._kurs_merken(s, kurs)
+
+    @staticmethod
+    def _kurs_merken(slot, kurs):
+        """Kurs in den Slot, bei einem veralteten auch dessen Zeitpunkt. Ohne den gilt er nicht."""
+        slot["preis_alt"] = (kurs.get("stand") or 0) if kurs.get("veraltet") else 0
+        slot["price_doi"] = 0.0 if kurs.get("veraltet") and not slot["preis_alt"] else kurs["price"]
+
+    def _kurs_uebernehmen(self, slot):
+        self._price_doi, self._preis_alt = slot["price_doi"], slot.get("preis_alt", 0)
 
     def _block_hoehen_laden(self, wm):
         """Aktuelle Blockhoehen fuer die Zahl der Bestaetigungen."""
@@ -2959,8 +3001,7 @@ class WalletApp(RuhigesFenster, ctk.CTk):
         # DOI-Preis
         if xt:
             try:
-                t = xt.get_ticker()
-                slot["price_doi"] = t["price"]
+                self._kurs_merken(slot, xt.get_ticker())
             except Exception:
                 pass
 
@@ -2971,13 +3012,15 @@ class WalletApp(RuhigesFenster, ctk.CTk):
             self._balances = slot["balances"].copy()
             self._bal_status = dict(slot.get("bal_status", {}))
             self._doi_connected = slot["doi_connected"]
-            self._price_doi = slot["price_doi"]
+            self._kurs_uebernehmen(slot)
             self._refresh_dashboard()
+            self._empfang_auffrischen()
             if self._current_page == "history":
                 self._refresh_history_async(force=True)
 
         self._safe_after(0, _apply)
         self._block_hoehen_laden(wm)
+        self._nachsuchen([slot])
 
     # ──────────────────────────────────────
     # Salden
@@ -3019,8 +3062,9 @@ class WalletApp(RuhigesFenster, ctk.CTk):
             else:
                 # Teilweise aus dem Cache – Wert ist plausibel, aber nicht frisch
                 status["doi"] = "stale"
-                logger.warning("DOI-Saldo unvollstaendig: %d Adresse(n) nicht abrufbar",
-                               len(doi_bal.get("stale_addresses", [])))
+                logger.warning("DOI-Saldo unvollstaendig: %d Adresse(n) nicht abrufbar, Adresssuche %s",
+                               len(doi_bal.get("stale_addresses", [])),
+                               "wird nachgeholt" if getattr(wm.doi, "nachsuche_noetig", False) else "fertig")
         except Exception as e:
             logger.warning("DOI-Saldo nicht abrufbar: %s", e)
             _mark("doi", False, status.get("doi") == "ok")
@@ -3057,10 +3101,14 @@ class WalletApp(RuhigesFenster, ctk.CTk):
         slot_idx = self._active_slot
         threading.Thread(target=self._do_refresh, args=(slot_idx,), daemon=True).start()
 
+    @staticmethod
+    def _tag(zeit):
+        return f"{datetime.fromtimestamp(zeit):%d.%m.%Y}"
+
     def _wert_usdt(self, kuerzel, menge):
         """Grober Wert in USDT oder None, wenn kein Kurs bekannt ist (ETH)."""
         if kuerzel in ("DOI", "wDOI"):  # wDOI ≈ DOI-Preis
-            return menge * self._price_doi if self._price_doi > 0 else None
+            return menge * self._price_doi if self._price_doi > 0 and not self._preis_alt else None
         return {"USDT": menge, "TRX": menge * 0.28}.get(kuerzel)
 
     def _do_refresh(self, slot_idx=None):
@@ -3077,8 +3125,7 @@ class WalletApp(RuhigesFenster, ctk.CTk):
         slot["doi_connected"] = bool(wm.doi and wm.doi.electrum and wm.doi.electrum.is_connected)
         if xt:
             try:
-                t = xt.get_ticker()
-                slot["price_doi"] = t["price"]
+                self._kurs_merken(slot, xt.get_ticker())
             except Exception:
                 pass
 
@@ -3089,7 +3136,7 @@ class WalletApp(RuhigesFenster, ctk.CTk):
             self._balances = slot["balances"].copy()
             self._bal_status = dict(slot.get("bal_status", {}))
             self._doi_connected = slot["doi_connected"]
-            self._price_doi = slot["price_doi"]
+            self._kurs_uebernehmen(slot)
             self._refresh_dashboard()
             self._zeige_verbindung()
 
@@ -3133,7 +3180,7 @@ class WalletApp(RuhigesFenster, ctk.CTk):
             self._bal_warn_label.pack_forget()
 
         # Summe nur, wenn der DOI-Kurs und alle beteiligten Salden bekannt sind
-        if self._price_doi > 0 and all(k in werte for k in ("DOI", "wDOI", "TRX", "USDT")):
+        if all(k in werte for k in ("DOI", "wDOI", "TRX", "USDT")):
             self._total_label.configure(text=f"≈ {zahl(sum(werte.values()), 2)} USDT")
             self._price_label.configure(
                 text=f"1 DOI = {zahl(self._price_doi, 6)} USDT"
@@ -3143,7 +3190,8 @@ class WalletApp(RuhigesFenster, ctk.CTk):
             self._total_label.configure(text="…" if laedt else "–")
             self._price_label.configure(
                 text="Guthaben werden geladen" if laedt else "" if not self.wm else
-                "DOI-Kurs nicht verfügbar" if not self._price_doi > 0 else "Nicht alle Salden bekannt")
+                "DOI-Kurs nicht verfügbar" if not self._price_doi > 0 else
+                f"DOI-Kurs veraltet ({self._tag(self._preis_alt)})" if self._preis_alt else "Nicht alle Salden bekannt")
 
         # Send-Seite auch aktualisieren
         if "send" in self._pages:
@@ -3173,7 +3221,7 @@ class WalletApp(RuhigesFenster, ctk.CTk):
 
     def _do_send(self):
         """Transaktion senden."""
-        if self._send_in_progress:
+        if self._send_in_progress or self._send_vorbereitung:
             return  # Eingabetaste waehrend einer laufenden Sendung
         self._send_kopieren.pack_forget()
         chain = self._send_chain.get()
@@ -3198,6 +3246,11 @@ class WalletApp(RuhigesFenster, ctk.CTk):
                 self._send_status.configure(text="❌ Das ist keine gültige Tron-Adresse", text_color=COLOR_ERROR)
                 return
 
+        gesperrt = empfaenger_gesperrt(chain, addr)
+        if gesperrt:
+            self._send_status.configure(text=f"❌ {gesperrt}", text_color=COLOR_ERROR)
+            return
+
         try:
             amount = zahl_lesen(amount_str)
             if amount <= 0:
@@ -3212,59 +3265,144 @@ class WalletApp(RuhigesFenster, ctk.CTk):
             self._send_status.configure(text="❌ Das Guthaben reicht nicht", text_color=COLOR_ERROR)
             return
 
+        # Slot-Kontext einfrieren – ein Tab-Wechsel waehrend des Sendens darf
+        # weder das falsche Wallet benutzen noch fremde Slots ueberschreiben.
+        slot_idx = self._active_slot
+        wm = self._wallet_slots[slot_idx]["wm"] or self.wm
+        if not wm:
+            return
+        self._send_vorbereitung = True
+        self._send_btn.configure(state="disabled", text="Gebühr wird berechnet …")
+        self._send_status.configure(text="")
+
+        def _vorbereiten():
+            angaben = fehler = unklar = None
+            try:
+                angaben = wm.versand_vorbereiten(chain, addr, amount)
+            except VersandUnklar as e:
+                unklar = e
+            except Exception as e:
+                fehler = str(e) or type(e).__name__
+
+            def _weiter():
+                try:
+                    if fehler:
+                        self._send_status.configure(text=f"❌ {fehler}", text_color=COLOR_ERROR)
+                    elif unklar:
+                        self._versand_ungeklaert(wm, chain, unklar)
+                    elif slot_idx != self._active_slot:
+                        self._send_status.configure(text="Abgebrochen, nichts gesendet",
+                                                    text_color=COLOR_TEXT_DIM)
+                    else:
+                        self._versand_bestaetigen(slot_idx, wm, chain, addr, amount, amount_str, angaben)
+                finally:
+                    self._send_vorbereitung = False
+                    if not self._send_in_progress:
+                        self._send_btn.configure(state="normal", text="Prüfen und senden")
+            self._safe_after(0, _weiter)
+
+        threading.Thread(target=_vorbereiten, daemon=True).start()
+
+    def _versand_ungeklaert(self, wm, chain, unklar):
+        """Dieselbe Sendung blieb vorhin ohne Antwort: genau sie wiederholen, nie eine zweite."""
+        txid = unklar.txid
+        self._send_status.configure(text=f"⚠ {unklar}", text_color=COLOR_WARNING)
+        self._send_kopieren.configure(command=lambda: self._copy_to_clipboard(txid))
+        self._send_kopieren.pack(anchor="w", pady=(6, 0))
+        # DOI wiederholt nach einer Wartezeit von selbst dieselbe Sendung
+        if chain == "DOI" or not self._rueckfrage(
+                "Sendung noch ungeklärt",
+                "Dieselbe Sendung ging vorhin hinaus, das Netz kennt sie aber noch nicht.\n\n"
+                "Genau diese Sendung noch einmal übertragen? Doppelt gezahlt wird dabei nicht.",
+                "Erneut übertragen"):
+            return
+        self._send_in_progress = True
+        self._send_btn.configure(state="disabled", text="Wird gesendet …")
+
+        def _uebertragen():
+            try:
+                wm.erneut_uebertragen(chain, txid)
+                inhalt, farbe = f"{OK} Übertragen\nTransaktions-ID: {shorten_addr(txid, 12)}", COLOR_SUCCESS
+            except Exception as e:
+                inhalt, farbe = f"⚠ {e}", COLOR_WARNING
+            self._send_in_progress = False
+
+            def _fertig():
+                self._send_status.configure(text=inhalt, text_color=farbe)
+                self._send_btn.configure(state="normal", text="Prüfen und senden")
+            self._safe_after(0, _fertig)
+
+        threading.Thread(target=_uebertragen, daemon=True).start()
+
+    def _versand_bestaetigen(self, slot_idx, wm, chain, addr, amount, amount_str, angaben):
+        """Gebühr zeigen, Passwort und Schutzregeln prüfen, dann senden."""
+        def _abgebrochen():
+            self._send_status.configure(text="Abgebrochen, nichts gesendet", text_color=COLOR_TEXT_DIM)
+
+        gebuehr, waehrung = angaben["gebuehr"], angaben["waehrung"]
+        max_gebuehr = angaben["hoechstens"]
+        kosten = (f"Netzwerkgebühr: etwa {zahl_genau(gebuehr)} {waehrung}, höchstens "
+                  f"{zahl_genau(max_gebuehr)} {waehrung}" if angaben.get("geschaetzt") else
+                  f"Netzwerkgebühr: {zahl_genau(gebuehr)} {waehrung}")
+        if angaben.get("hoch") and not self._rueckfrage(
+                "Ungewöhnlich hohe Gebühr", kosten + "." + (
+                    "\n\nMeist wird es nach einigen Stunden billiger." if waehrung == "ETH" else ""),
+                "Trotzdem weiter"):
+            return _abgebrochen()
+
         # Bestätigung
         dialog = PasswordConfirmDialog(
             self,
             title="Transaktion bestätigen",
-            message=f"Du sendest {zahl_genau(amount)} {chain} an diese Adresse. "
-                    "Bitte vergleiche sie vollständig, eine Sendung lässt sich nicht zurückholen.",
+            message="\n\n".join([
+                f"Du sendest {zahl_genau(amount)} {chain} an diese Adresse. "
+                "Bitte vergleiche sie vollständig, eine Sendung lässt sich nicht zurückholen.",
+                kosten, *(f"Achtung: {h}" for h in angaben.get("hinweise", ()))]),
             detail=group_addr(addr),
         )
         pw = dialog.get_input()
         if not pw:
-            self._send_status.configure(text="Abgebrochen, nichts gesendet", text_color=COLOR_TEXT_DIM)
-            return
+            return _abgebrochen()
 
-        # Passwort WIRKLICH verifizieren (scrypt, ~1s) – vorher autorisierte
-        # jede beliebige nicht-leere Eingabe die Transaktion!
-        self._send_status.configure(text="Passwort wird geprüft …", text_color=COLOR_WARNING)
-        self.update_idletasks()
-        if not self.wm or not self.wm.verify_password(pw):
+        # Passwort WIRKLICH verifizieren – vorher autorisierte jede beliebige
+        # nicht-leere Eingabe die Transaktion!
+        if not wm.verify_password(pw):
             self._send_status.configure(text="❌ Falsches Passwort", text_color=COLOR_ERROR)
             return
 
         # Tageslimit pruefen (nur Pruefung – verbucht wird erst nach Erfolg)
-        if not self._check_daily_limit(amount, chain):
-            self._send_status.configure(text="Abgebrochen, nichts gesendet", text_color=COLOR_TEXT_DIM)
-            return
+        # Eine reine Wiederholung ist schon verbucht
+        if angaben.get("wiederholt") not in self._verbucht and not self._check_daily_limit(amount, chain):
+            return _abgebrochen()
         eur_value = self._estimate_eur_value(amount, chain)
 
         # Undo-Timer
         if not self._show_undo_countdown(chain, addr, amount):
-            self._send_status.configure(text="Abgebrochen, nichts gesendet", text_color=COLOR_TEXT_DIM)
-            return
+            return _abgebrochen()
 
         # Senden
         self._send_btn.configure(state="disabled", text="Wird gesendet …")
         self._send_status.configure(text="")
-
-        # Slot-Kontext einfrieren – ein Tab-Wechsel waehrend des Sendens darf
-        # weder das falsche Wallet benutzen noch fremde Slots ueberschreiben.
-        slot_idx = self._active_slot
         slot = self._wallet_slots[slot_idx]
-        wm = slot["wm"] or self.wm
         self._send_in_progress = True
 
         def _send_thread():
+            unklar = None
             try:
-                result = wm.send(chain, addr, amount)
-                # TronGrid liefert den Schluessel als "txID"
-                tx_id = result.get("txid") or result.get("txID") or "N/A"
+                try:
+                    result = wm.send(chain, addr, amount, max_gebuehr=max_gebuehr)
+                    # TronGrid liefert den Schluessel als "txID"
+                    tx_id = result.get("txid") or result.get("txID") or "N/A"
+                except VersandUnklar as e:
+                    # Kann angekommen sein: behandeln wie gesendet, aber deutlich warnen
+                    unklar, tx_id = str(e), e.txid
 
                 def _gesendet():
                     self._send_status.configure(
-                        text=f"{OK} Gesendet: {zahl_genau(amount)} {chain}\nTransaktions-ID: "
-                             f"{shorten_addr(tx_id, 12)}", text_color=COLOR_SUCCESS)
+                        text=f"⚠ {unklar}" if unklar else
+                             f"{OK} Gesendet: {zahl_genau(amount)} {chain}\nTransaktions-ID: "
+                             f"{shorten_addr(tx_id, 12)}",
+                        text_color=COLOR_WARNING if unklar else COLOR_SUCCESS)
                     self._send_kopieren.configure(command=lambda: self._copy_to_clipboard(tx_id))
                     self._send_kopieren.pack(anchor="w", pady=(6, 0))
                     # Felder leeren, damit dieselbe Sendung nicht versehentlich
@@ -3275,9 +3413,11 @@ class WalletApp(RuhigesFenster, ctk.CTk):
                         self._pruefe_eingabe()
 
                 self._safe_after(0, _gesendet)
-                # Tageslimit erst NACH erfolgreichem Senden verbuchen –
-                # Abbrueche/Fehler duerfen das Limit nicht verbrauchen.
-                if eur_value is not None:
+                # Tageslimit erst NACH dem Senden verbuchen –
+                # Abbrueche/Fehler duerfen das Limit nicht verbrauchen. Wird eine ungeklaerte
+                # Sendung nur wiederholt, steht sie schon drin.
+                if eur_value is not None and tx_id not in self._verbucht:
+                    self._verbucht.add(tx_id)
                     self._safe_after(0, lambda: self._add_daily_send(eur_value))
                 # Salden aktualisieren (in den Slot-eigenen Speicher)
                 self._load_balances(wm, slot["balances"], slot.setdefault("bal_status", {}))
@@ -3329,6 +3469,14 @@ class WalletApp(RuhigesFenster, ctk.CTk):
         def _zeigen(funktion):
             self._safe_after(0, funktion)
 
+        def _handel(gelistet):
+            # None: nicht feststellbar
+            if gelistet is not None:
+                if self._xt_ruht and gelistet and not self._order_laeuft:
+                    self._order_btn.configure(state="normal")
+                self._xt_ruht = not gelistet
+            self._order_anzeigen()
+
         try:
             t = xt.get_ticker()
             t24 = xt.get_ticker_24h()
@@ -3342,19 +3490,29 @@ class WalletApp(RuhigesFenster, ctk.CTk):
                 self._xt_change_label.configure(text="")
                 self._xt_stats_label.configure(text=msg)
             _zeigen(_fehler)
+            gelistet = xt.ist_gelistet()
+            _zeigen(lambda: _handel(gelistet))
             return
 
         def _kurs():
             plus = t24["change_pct"] >= 0
             self._xt_price_label.configure(text=f"1 DOI = {zahl(t['price'], 6)} USDT")
-            self._xt_change_label.configure(
-                text=f"{'+' if plus else '−'}{zahl(abs(t24['change_pct']), 2)} %",
-                text_color=COLOR_SUCCESS if plus else COLOR_ERROR)
+            if t.get("veraltet"):
+                self._xt_change_label.configure(
+                    text=f"Letzter Kurs vom {self._tag(t['stand'])}" if t.get("stand") else
+                         "Kurs veraltet", text_color=COLOR_WARNING)
+            else:
+                self._xt_change_label.configure(
+                    text=f"{'+' if plus else '−'}{zahl(abs(t24['change_pct']), 2)} %",
+                    text_color=COLOR_SUCCESS if plus else COLOR_ERROR)
+            self._order_anzeigen()
             self._xt_stats_label.configure(
                 text=f"24 Stunden: Hoch {zahl(t24['high'], 6)} · Tief {zahl(t24['low'], 6)} · "
                      f"Umsatz {zahl(t24['volume'], 0)} DOI")
             textfeld_setzen(self._ob_text, self._orderbuch_zeilen(ob))
         _zeigen(_kurs)
+        gelistet = xt.ist_gelistet()
+        _zeigen(lambda: _handel(gelistet))
 
         if xt.has_credentials:
             try:
@@ -3399,6 +3557,8 @@ class WalletApp(RuhigesFenster, ctk.CTk):
                                f"{zahl(summe, 0):>12}", marke))
             return zeilen
 
+        if not ob["asks"] and not ob["bids"]:
+            return ["Das Orderbuch ist leer."]
         return ([(f"{'Preis':>9}{'Menge DOI':>12}{'Summe':>12}", "dim")]
                 + _seite(ob["asks"], "verkauf")[::-1]
                 + [(f"  Abstand {zahl(ob['spread_pct'], 2)} %", "dim")]
@@ -3493,25 +3653,66 @@ class WalletApp(RuhigesFenster, ctk.CTk):
         if not self.wm.verify_password(pw):
             self._order_status.configure(text="❌ Falsches Passwort", text_color=COLOR_ERROR)
             return
+        self._order_laeuft = True
         self._order_status.configure(text="Order wird gesendet …", text_color=COLOR_WARNING)
+        self._order_btn.configure(state="disabled")
+        # Blieb dieselbe Order vorhin ohne Antwort, gilt ihre Kennung weiter. So
+        # laesst sie sich wiederfinden und geht nicht zweimal hinaus.
+        schluessel = (side, order_type, price, quantity)
+        offen = self._order_unklar.get(schluessel)
+        kennung = offen or xt.neue_kennung()
 
         def _do():
             try:
-                if order_type == "limit":
-                    result = xt.place_limit_order(side, price, quantity)
+                order = xt.suche_order(kennung) if offen else None
+                von_vorhin = order is not None
+                if order is None:
+                    try:
+                        if order_type == "limit":
+                            order = xt.place_limit_order(side, price, quantity, client_order_id=kennung)
+                        else:
+                            order = xt.place_market_order(side, quantity, client_order_id=kennung)
+                    except OrderUnklar:
+                        self._order_unklar[schluessel] = kennung
+                        try:
+                            order = xt.suche_order(kennung)
+                        except Exception as e:
+                            logger.debug("Order %s nicht auffindbar: %s", kennung, e)
+                if order is None:
+                    inhalt, farbe = (f"⚠ XT.com hat nicht geantwortet. Die Order {kennung} kann trotzdem "
+                                     "angekommen sein. Bitte „Offene Orders“ und dein Guthaben bei "
+                                     "XT.com prüfen, bevor du es erneut versuchst."), COLOR_WARNING
                 else:
-                    result = xt.place_market_order(side, quantity)
-                order_id = result.get("order_id") or "N/A"
-                self.after(0, lambda: self._order_status.configure(
-                    text=f"{OK} Order #{order_id} aufgegeben", text_color=COLOR_SUCCESS))
+                    self._order_unklar.pop(schluessel, None)
+                    nummer = f"#{order.get('order_id') or kennung}"
+                    stand = str(order.get("status") or "").upper()
+                    if stand in ("CANCELED", "REJECTED", "EXPIRED"):
+                        teil = order.get("filled") or 0
+                        inhalt, farbe = (
+                            f"⚠ Die Order {nummer} gilt nicht mehr (Stand bei XT.com: {stand}). Ausgeführt: "
+                            f"{zahl(teil)} DOI. Es wurde keine neue gesendet."), COLOR_WARNING
+                    elif von_vorhin:
+                        inhalt, farbe = (f"{OK} Die Order von vorhin ist angekommen ({nummer}). "
+                                         "Es wurde keine neue gesendet."), COLOR_SUCCESS
+                    else:
+                        inhalt, farbe = f"{OK} Order {nummer} aufgegeben", COLOR_SUCCESS
             except Exception as e:
-                err = str(e)
-                if "SYMBOL_005" in err:
-                    err = "API-Trading für DOI/USDT nicht freigeschaltet (SYMBOL_005)"
-                self.after(0, lambda: self._order_status.configure(
-                    text=f"❌ {err}", text_color=COLOR_ERROR))
+                inhalt, farbe = f"❌ {self._xt_fehlertext(e)}", COLOR_ERROR
+
+            def _fertig():
+                self._order_laeuft = False
+                self._order_status.configure(text=inhalt, text_color=farbe)
+                self._order_btn.configure(state="disabled" if self._xt_ruht else "normal")
+            self._safe_after(0, _fertig)
+            self._load_exchange_data()
 
         threading.Thread(target=_do, daemon=True).start()
+
+    @staticmethod
+    def _xt_fehlertext(fehler):
+        if "SYMBOL_005" in str(fehler):
+            return "API-Trading für DOI/USDT nicht freigeschaltet (SYMBOL_005)"
+        return str(fehler)
 
     def _cancel_all_orders(self):
         """Alle offenen Orders stornieren."""
@@ -3521,19 +3722,16 @@ class WalletApp(RuhigesFenster, ctk.CTk):
                                 "Alle offenen DOI/USDT-Orders bei XT.com werden zurückgezogen.",
                                 "Alle stornieren"):
             return
+        xt = self.xt
 
         def _do():
             try:
-                result = self.xt.cancel_all_orders()
-                self.after(0, lambda: self._order_status.configure(
-                    text=f"{OK} Alle Orders storniert", text_color=COLOR_SUCCESS))
-                self._load_exchange_data()
+                xt.cancel_all_orders()  # prueft selbst, ob noch eine offen ist
+                inhalt, farbe = f"{OK} Alle Orders storniert", COLOR_SUCCESS
             except Exception as e:
-                err = str(e)
-                if "SYMBOL_005" in err:
-                    err = "API-Trading nicht freigeschaltet (SYMBOL_005)"
-                self.after(0, lambda: self._order_status.configure(
-                    text=f"❌ {err}", text_color=COLOR_ERROR))
+                inhalt, farbe = f"❌ {self._xt_fehlertext(e)}", COLOR_ERROR
+            self._safe_after(0, lambda: self._order_status.configure(text=inhalt, text_color=farbe))
+            self._load_exchange_data()
 
         threading.Thread(target=_do, daemon=True).start()
 
@@ -3589,13 +3787,15 @@ class WalletApp(RuhigesFenster, ctk.CTk):
             errors = []
             all_rows = []
             sheets = {}
+            namen = set()
             try:
                 for slot_idx in opts["slots"]:
                     slot = self._wallet_slots[slot_idx]
                     wm = slot["wm"]
-                    name = slot["name"]
                     if not wm:
                         continue
+                    # Gleich benannte Wallets duerfen sich nicht ueberschreiben
+                    name = tx_export.eindeutiger_name(slot["name"], namen)
                     _status(f"{name}: Transaktionen werden geladen …")
                     if opts["full"] or not slot.get("hist_data"):
                         data = self._fetch_history_data(
@@ -4047,6 +4247,8 @@ class WalletApp(RuhigesFenster, ctk.CTk):
             heading = "Tageslimit überschritten"
             details = (stand + f"Diese Sendung: etwa {zahl(eur_value, 2)} EUR\n"
                        f"Danach: etwa {zahl(today_total + eur_value, 2)} EUR")
+            if chain in ("DOI", "wDOI") and self._preis_alt:
+                details += f"\nGerechnet mit dem DOI-Kurs vom {self._tag(self._preis_alt)}."
         else:
             return True
         # Kein _add_daily_send hier – Verbuchung erst nach Sende-Erfolg
@@ -4117,11 +4319,11 @@ class WalletApp(RuhigesFenster, ctk.CTk):
         """Wallet sauber beenden."""
         # Laufende Sendung? Erst nachfragen – sonst geht die Status-Anzeige
         # der Transaktion verloren.
-        if self._send_in_progress:
+        if self._send_in_progress or self._order_laeuft:
             from tkinter import messagebox
             if not messagebox.askyesno(
                 "Transaktion läuft",
-                "Eine Transaktion wird gerade gesendet.\n"
+                "Eine Transaktion oder Order wird gerade gesendet.\n"
                 "Wirklich beenden?",
                 parent=self,
             ):

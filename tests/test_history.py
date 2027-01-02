@@ -18,6 +18,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import wallet_gui
+from src.wallet.crypto_utils import address_to_script_pubkey, hash256
 from src.wallet.doi_wallet import DoiWallet
 from src.wallet.eth_wallet import EthWallet
 from src.wallet.wallet_manager import WalletManager
@@ -77,7 +78,7 @@ class TestEthHistory(unittest.TestCase):
                 _eth_row(hash="0xd", **{"from": OTHER, "to": ME})]
         with self._get(_response(rows)):
             txs = {t["hash"]: t for t in self.eth.get_eth_history(limit=200)}
-        self.assertEqual(txs["0xa"]["note"], "gas")
+        self.assertEqual(txs["0xa"]["note"], "Netzwerkgebühr")
         self.assertAlmostEqual(txs["0xb"]["value"], 0.000021)   # nur Gebuehr
         self.assertAlmostEqual(txs["0xc"]["value"], 1.000021)
         self.assertNotIn("0xd", txs)                            # fremde Gebuehr
@@ -163,6 +164,13 @@ class TestTronNormalize(unittest.TestCase):
         self.assertTrue(n["confirmed"])          # vorher "Unbestaetigt"
 
 
+# Vorgaenger-Transaktion: 10 DOI auf die erste Empfangsadresse des Testwallets
+def _vorgaenger(addr):
+    script = address_to_script_pubkey(addr)
+    return (b"\x01\0\0\0\x01" + b"\x11" * 32 + b"\0" * 5 + b"\xff" * 4 + b"\x01"
+            + (10 ** 9).to_bytes(8, "little") + bytes([len(script)]) + script + b"\0" * 4)
+
+
 class _Electrum:
     def __init__(self, connected=True, online=True):
         self.is_connected, self.online, self.error = connected, online, None
@@ -178,7 +186,11 @@ class _Electrum:
         return {"confirmed": 10 ** 9, "unconfirmed": 0}
 
     def get_utxos(self, addr):
-        return [{"tx_hash": "ab" * 32, "tx_pos": 0, "value": 10 ** 9, "height": 1}]
+        self.roh = _vorgaenger(addr)
+        return [{"tx_hash": hash256(self.roh)[::-1].hex(), "tx_pos": 0, "value": 10 ** 9, "height": 1}]
+
+    def get_raw_transactions(self, hashes):
+        return [self.roh.hex() for _ in hashes]
 
     def broadcast_transaction(self, raw):
         if self.error:

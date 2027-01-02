@@ -2,10 +2,11 @@
 # © 2026 Ottmar Neuburger, WEBanizer AG – MIT License
 #
 # Installation: pip install -r requirements.txt
+# Die EXE wird mit den genauen Versionen aus requirements-lock.txt gebaut.
 
 # ── GUI ──
-customtkinter>=5.2.0
-Pillow>=10.0.0
+customtkinter>=5.2.0,<6
+Pillow>=13.0.0
 qrcode>=7.4.0
 
 # ── Kryptographie ──
@@ -14,8 +15,8 @@ mnemonic>=0.21
 pycryptodome>=3.20.0
 
 # ── Ethereum / Web3 ──
-web3>=6.0.0
-eth-account>=0.11.0
+web3>=7.16.0,<8
+eth-account>=0.13.7,<0.14
 # bip-utils>=2.9.0   # entfernt: nicht verwendet, benötigt C++-Compiler.
 #                    # BIP-32/44 wird in src/wallet/seed_manager.py manuell abgeleitet.
 
@@ -24,8 +25,11 @@ openpyxl>=3.1.0        # Excel-Export der Transaktionen (CSV geht auch ohne)
 
 # ── Netzwerk & Konfiguration ──
 requests>=2.31.0
+urllib3>=2.8.0
+aiohttp>=3.14.4          # über web3
+multidict>=6.9.1         # über web3
 PyYAML>=6.0
-certifi>=2024.0.0
+certifi>=2026.10.19
 
 # ── Build (optional, nur für EXE-Erstellung) ──
-# pyinstaller>=6.0
+# pyinstaller==6.20.0

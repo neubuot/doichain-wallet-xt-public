@@ -15,25 +15,37 @@ import argparse
 import getpass
 import os
 import sys
+import threading
+import time
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 from pathlib import Path
 
 # Projektroot zum Path hinzufügen
 sys.path.insert(0, str(Path(__file__).parent))
 
+from src.wallet.fehler import VersandUnklar
 from src.wallet.wallet_manager import WalletManager
 from src.wallet.tron_crypto import validate_tron_address, sun_to_trx, raw_to_usdt
 from src.wallet.crypto_utils import validate_address as validate_doi_address
-from src.exchange.xt_client import XTClient
+from src.exchange.xt_client import OrderUnklar, XTClient
+from src.utils.config import KonfigFehler, load_config
 
 
+@lru_cache(maxsize=None)
 def load_config_data():
-    """Lädt die gesamte Konfiguration."""
+    """Lädt die gesamte Konfiguration. Hinweise erscheinen so nur einmal."""
     try:
-        from src.utils.config import load_config
-        return load_config()
-    except Exception:
+        config = load_config()
+    except FileNotFoundError:
         return {}
+    except KonfigFehler as e:
+        print(f"  ⚠️  {e}")
+        print("  Das Programm läuft ohne diese Einstellungen und API-Schlüssel.\n")
+        return {}
+    for hinweis in config.get("_hinweise", []):
+        print(f"  ⚠️  {hinweis}\n")
+    return config
 
 
 def load_tron_api_key():
@@ -88,10 +100,38 @@ def _auto_connect_doi(wm):
         ok = wm.connect_doi()
         if ok:
             print("✅")
+            _nachsuchen(wm)
         else:
             print("⚠️ fehlgeschlagen (Option 7 zum Wiederholen)")
     except Exception as e:
         print(f"⚠️ {e}")
+
+
+def _nachsuchen(wm):
+    """Holt eine ausstehende Adresssuche im Hintergrund nach."""
+    def suchen():
+        try:
+            wm.nachsuche()
+        except Exception:
+            pass  # bleibt ausstehend, beim nächsten Verbinden wieder
+
+    if wm.doi.nachsuche_noetig:
+        print("  Weitere Adressen werden im Hintergrund gesucht, der Saldo kann noch steigen.")
+        threading.Thread(target=suchen, daemon=True).start()
+
+
+def _neu_speichern(wm):
+    """Speichert ein neues Wallet, nie über eine vorhandene Datei."""
+    vorschlag, n = "wallet.dat", 1
+    while Path(vorschlag).exists() or Path(vorschlag + ".state.json").exists():
+        n += 1
+        vorschlag = f"wallet-{n}.dat"
+    while True:
+        pfad = input(f"  Wallet speichern als [{vorschlag}]: ").strip() or vorschlag
+        try:
+            return wm.save(pfad)
+        except OSError as e:
+            print(f"  ❌ {e}")
 
 
 def startup(wallet_path=None):
@@ -111,6 +151,11 @@ def startup(wallet_path=None):
         except ValueError as e:
             print(f"  ❌ {e}")
             return None
+
+    if wallet_path:
+        # Ohne Menü: Ein Tippfehler soll nicht zu einem neuen Wallet führen
+        print(f"  ❌ Datei nicht gefunden: {wallet_path}")
+        return None
 
     # Menü: Neu / Wiederherstellen / Laden
     print("  Was möchtest du tun?")
@@ -147,9 +192,7 @@ def startup(wallet_path=None):
         input("  Drücke ENTER wenn du die Phrase notiert hast...")
 
         # Automatisch speichern
-        default_path = "wallet.dat"
-        save_path = input(f"  Wallet speichern als [{default_path}]: ").strip() or default_path
-        wm.save(save_path)
+        save_path = _neu_speichern(wm)
         print(f"  ✅ Wallet gespeichert: {save_path}")
         _auto_connect_doi(wm)
         return wm
@@ -160,9 +203,8 @@ def startup(wallet_path=None):
         pw = get_password("  Neues Passwort (min. 8 Zeichen): ", confirm=True)
         try:
             wm.restore(mnemonic, pw)
-            save_path = input("  Wallet speichern als [wallet.dat]: ").strip() or "wallet.dat"
-            wm.save(save_path)
-            print(f"  ✅ Wallet wiederhergestellt und gespeichert!")
+            save_path = _neu_speichern(wm)
+            print(f"  ✅ Wallet wiederhergestellt und gespeichert: {save_path}")
             _auto_connect_doi(wm)
             return wm
         except ValueError as e:
@@ -236,6 +278,49 @@ def show_addresses(wm):
         print(f"    [{i}] {addr}{marker}")
 
 
+def _bestaetigen_und_senden(wm, chain, to_addr, amount):
+    """Zeigt die Gebühr, fragt nach und sendet höchstens zu dieser Gebühr."""
+    try:
+        v = wm.versand_vorbereiten(chain, to_addr, amount)
+    except VersandUnklar as e:
+        print(f"\n  ⚠️  {e}")
+        if chain != "DOI" and input("  Genau diese Sendung noch einmal übertragen? Doppelt gezahlt "
+                                    "wird dabei nicht. (ja/nein): ").strip().lower() == "ja":
+            try:
+                print(f"  ✅ Übertragen: {wm.erneut_uebertragen(chain, e.txid)}")
+            except Exception as e2:
+                print(f"\n  ⚠️  {e2}")
+        return
+    except Exception as e:
+        print(f"\n  ❌ Fehler: {e}")
+        return
+
+    max_gebuehr = v["hoechstens"]
+    print(f"  Gebühr:  {'etwa ' if v['geschaetzt'] else ''}{v['gebuehr']:.8f} {v['waehrung']}"
+          + (f", höchstens {max_gebuehr:.8f}" if v["geschaetzt"] else ""))
+    if v["hoch"]:
+        print("  ⚠️  Die Gebühr ist ungewöhnlich hoch!")
+    for hinweis in v["hinweise"]:
+        print(f"  ⚠️  {hinweis}")
+
+    confirm = input("  Bestätigen? (ja/nein): ").strip().lower()
+    if confirm not in ("ja", "j", "yes", "y"):
+        print("  Abgebrochen.")
+        return
+
+    try:
+        result = wm.send(chain, to_addr, amount, max_gebuehr=max_gebuehr)
+        tx_id = result.get("txid") or result.get("txID") or "N/A"
+        print(f"\n  ✅ Transaktion gesendet!")
+        print(f"  TX-ID: {tx_id}")
+        if chain in ("TRX", "USDT"):
+            print(f"  https://tronscan.org/#/transaction/{tx_id}")
+    except VersandUnklar as e:
+        print(f"\n  ⚠️  {e}")
+    except Exception as e:
+        print(f"\n  ❌ Fehler: {e}")
+
+
 def send_doi(wm):
     """DOI senden."""
     print()
@@ -268,19 +353,7 @@ def send_doi(wm):
     print()
     print(f"  Sende: {amount:.8f} DOI")
     print(f"  An:    {to_addr}")
-    confirm = input("  Bestätigen? (ja/nein): ").strip().lower()
-
-    if confirm not in ("ja", "j", "yes", "y"):
-        print("  Abgebrochen.")
-        return
-
-    try:
-        result = wm.send("DOI", to_addr, amount)
-        tx_id = result.get("txid", "N/A")
-        print(f"\n  ✅ Transaktion gesendet!")
-        print(f"  TX-ID: {tx_id}")
-    except Exception as e:
-        print(f"\n  ❌ Fehler: {e}")
+    _bestaetigen_und_senden(wm, "DOI", to_addr, amount)
 
 
 def send_trx(wm):
@@ -306,7 +379,11 @@ def send_trx(wm):
         return
 
     # Aktueller Saldo
-    balance = wm.tron.get_trx_balance()
+    try:
+        balance = wm.tron.get_trx_balance()
+    except Exception as e:
+        print(f"  ❌ Saldo nicht abrufbar, nichts gesendet: {e}")
+        return
     print(f"\n  Aktueller Saldo: {balance:,.6f} TRX")
     print(f"  Sende:           {amount:,.6f} TRX")
     print(f"  An:              {to_addr}")
@@ -315,22 +392,7 @@ def send_trx(wm):
         print(f"  ❌ Unzureichender Saldo!")
         return
 
-    confirm = input("  Bestätigen? (ja/nein): ").strip().lower()
-    if confirm not in ("ja", "j", "yes", "y"):
-        print("  Abgebrochen.")
-        return
-
-    try:
-        result = wm.send("TRX", to_addr, amount)
-        tx_id = result.get("txID", "N/A")
-        if result and "error" not in result:
-            print(f"\n  ✅ Transaktion gesendet!")
-            print(f"  TX-ID: {tx_id}")
-            print(f"  https://tronscan.org/#/transaction/{tx_id}")
-        else:
-            print(f"\n  ❌ Fehler: {result.get('error', 'Unbekannt')}")
-    except Exception as e:
-        print(f"\n  ❌ Fehler: {e}")
+    _bestaetigen_und_senden(wm, "TRX", to_addr, amount)
 
 
 def send_usdt(wm):
@@ -357,8 +419,12 @@ def send_usdt(wm):
         return
 
     # Salden prüfen
-    usdt_balance = wm.tron.get_usdt_balance()
-    trx_balance = wm.tron.get_trx_balance()
+    try:
+        usdt_balance = wm.tron.get_usdt_balance()
+        trx_balance = wm.tron.get_trx_balance()
+    except Exception as e:
+        print(f"  ❌ Saldo nicht abrufbar, nichts gesendet: {e}")
+        return
 
     print(f"\n  USDT-Saldo:  {usdt_balance:,.6f} USDT")
     print(f"  TRX für Gas: {trx_balance:,.6f} TRX")
@@ -373,22 +439,7 @@ def send_usdt(wm):
         print(f"  ❌ Mindestens 5 TRX für Gas nötig! (aktuell: {trx_balance:.6f})")
         return
 
-    confirm = input("  Bestätigen? (ja/nein): ").strip().lower()
-    if confirm not in ("ja", "j", "yes", "y"):
-        print("  Abgebrochen.")
-        return
-
-    try:
-        result = wm.send("USDT", to_addr, amount)
-        tx_id = result.get("txID", "N/A")
-        if result and "error" not in result:
-            print(f"\n  ✅ USDT-Transaktion gesendet!")
-            print(f"  TX-ID: {tx_id}")
-            print(f"  https://tronscan.org/#/transaction/{tx_id}")
-        else:
-            print(f"\n  ❌ Fehler: {result.get('error', 'Unbekannt')}")
-    except Exception as e:
-        print(f"\n  ❌ Fehler: {e}")
+    _bestaetigen_und_senden(wm, "USDT", to_addr, amount)
 
 
 def query_external(wm):
@@ -428,6 +479,7 @@ def connect_doi(wm):
         ok = wm.connect_doi()
         if ok:
             print("✅")
+            _nachsuchen(wm)
         else:
             print("❌ Verbindung fehlgeschlagen")
     except Exception as e:
@@ -437,6 +489,13 @@ def connect_doi(wm):
 # ──────────────────────────────────────────────
 # XT.com Exchange Funktionen
 # ──────────────────────────────────────────────
+
+def _kurs_warnung(t):
+    """Warnt, wenn der letzte Kurs von XT.com veraltet ist."""
+    if t["veraltet"]:
+        stand = time.strftime("vom %d.%m.%Y", time.localtime(t["stand"])) if t["stand"] else "unbekannten Alters"
+        print(f"  ⚠️  Dieser Kurs ist veraltet, er ist {stand}. XT.com hat seither keinen Handel gemeldet.")
+
 
 def show_doi_price(xt):
     """DOI/USDT Marktdaten anzeigen."""
@@ -454,6 +513,7 @@ def show_doi_price(xt):
         print(f"  │  24h Änd:   {t24['change_pct']:>+11.2f}%               │")
         print(f"  │  Spread:    {ob['spread']:>12.6f} ({ob['spread_pct']:.2f}%)      │")
         print(f"  └──────────────────────────────────────────────┘")
+        _kurs_warnung(t)
 
         print(f"\n  Orderbuch (Top 5):")
         print(f"  {'ASK (Verkauf)':>15s}  {'Preis':>10s}  {'Menge':>10s}  {'Gesamt':>10s}")
@@ -467,12 +527,21 @@ def show_doi_price(xt):
         print(f"  ❌ {e}")
 
 
+def _seite():
+    """Fragt nach Kauf oder Verkauf. Alles Unklare ist ein Fehler, kein Verkauf."""
+    eingabe = input("  Kaufen oder Verkaufen? (k/v): ").strip().lower()
+    if eingabe in ("k", "kauf", "kaufen", "buy"):
+        return "BUY"
+    if eingabe in ("v", "verkauf", "verkaufen", "sell"):
+        return "SELL"
+    raise ValueError("Bitte k oder v eingeben")
+
+
 def show_vwap(xt):
     """VWAP-Berechnung für eine bestimmte Menge."""
     print()
     try:
-        side = input("  Kaufen oder Verkaufen? (k/v): ").strip().lower()
-        side = "BUY" if side in ("k", "buy", "kaufen") else "SELL"
+        side = _seite()
 
         amount = float(input("  Menge (DOI): ").strip())
 
@@ -528,11 +597,14 @@ def place_order(xt):
     try:
         # Aktuellen Preis anzeigen
         t = xt.get_ticker()
-        print(f"  Aktueller DOI-Preis: {t['price']:.6f} USDT")
+        print(f"  Letzter DOI-Preis: {t['price']:.6f} USDT")
+        _kurs_warnung(t)
+        if xt.ist_gelistet() is False:
+            print("  ❌ XT.com bietet den Handel mit DOI zurzeit nicht an.")
+            return
         print()
 
-        side = input("  Kaufen oder Verkaufen? (k/v): ").strip().lower()
-        side = "BUY" if side in ("k", "buy", "kaufen") else "SELL"
+        side = _seite()
 
         order_type = input("  Order-Typ (limit/market) [limit]: ").strip().lower() or "limit"
 
@@ -577,8 +649,17 @@ def place_order(xt):
         else:
             print("  ❌ Ungültiger Order-Typ")
 
-    except ValueError as e:
-        print(f"  ❌ {e}")
+    except OrderUnklar as e:
+        print(f"\n  ⚠️  {e}")
+        try:
+            order = xt.suche_order(e.client_order_id)
+        except Exception as fehler:
+            print(f"  Nachsehen ist gerade nicht möglich: {fehler}")
+        else:
+            if order:
+                print(f"  Die Order besteht: Nr. {order['order_id']}, Status {order['status']}")
+            else:
+                print("  Bei XT.com ist sie noch nicht zu finden, das kann sich noch ändern.")
     except Exception as e:
         print(f"  ❌ {e}")
 

@@ -39,6 +39,7 @@ import hmac
 import json
 import logging
 import os
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,6 +49,7 @@ from Crypto.Cipher import AES
 from Crypto.Protocol.KDF import scrypt
 from mnemonic import Mnemonic
 
+from . import doi_wallet, tron_wallet
 from .bip39_wordlist import get_mnemonic
 from .doi_wallet import DoiWallet
 from .transaction import FEE_PER_BYTE
@@ -57,6 +59,7 @@ from .doichain_network import MAINNET as DOI_MAINNET, TESTNET as DOI_TESTNET
 
 # Ethereum / wDOI (optional – nur wenn web3 installiert)
 try:
+    from . import eth_wallet
     from .eth_wallet import EthWallet, validate_eth_address
     from .eth_network import ETH_MAINNET
     HAS_ETH = True
@@ -87,6 +90,18 @@ KDF_MAX_P = 16
 
 # Unterstützte Chains
 SUPPORTED_CHAINS = ("DOI", "TRX", "USDT", "ETH", "wDOI")
+
+
+def empfaenger_gesperrt(chain: str, addr: str) -> Optional[str]:
+    """Warum an diese Adresse nicht gesendet werden darf, sonst None. Ohne Netz."""
+    chain = chain.upper()
+    if chain == "DOI":
+        return doi_wallet.empfaenger_gesperrt(addr)
+    if chain in ("TRX", "USDT"):
+        return tron_wallet.empfaenger_gesperrt(addr)
+    if chain in ("ETH", "WDOI") and HAS_ETH:
+        return eth_wallet.empfaenger_gesperrt(addr)
+    return None
 
 
 # ──────────────────────────────────────────────
@@ -243,6 +258,8 @@ class WalletManager:
         self.eth: Optional[EthWallet] = None
 
         self._tron_api_key = tron_api_key
+        # Nachsuche und Versand speichern den Stand aus verschiedenen Threads
+        self._state_lock = threading.Lock()
 
     # ──────────────────────────────────────────
     # Erstellen / Wiederherstellen / Laden
@@ -266,6 +283,7 @@ class WalletManager:
         mnemo = get_mnemonic()
         self._mnemonic = mnemo.generate(strength)
         self._password = password
+        self._wallet_path = None  # die zuvor geoeffnete Datei gehoert einem anderen Seed
         self._settings["created"] = datetime.now(timezone.utc).isoformat()
 
         # Sub-Wallets initialisieren
@@ -295,10 +313,13 @@ class WalletManager:
 
         self._mnemonic = mnemonic.strip()
         self._password = password
+        self._wallet_path = None  # die zuvor geoeffnete Datei gehoert einem anderen Seed
         self._settings["created"] = datetime.now(timezone.utc).isoformat()
 
         # Sub-Wallets initialisieren
         self._init_wallets(passphrase)
+        # Der Seed kann Guthaben auf hohen Indizes haben (0.9.5 bis 0.9.8). Die
+        # Tiefensuche steht bei jedem neuen DoiWallet aus, siehe nachsuche().
 
         logger.info("Wallet wiederhergestellt")
         return self.primary_addresses
@@ -346,23 +367,24 @@ class WalletManager:
     # Speichern / Laden
     # ──────────────────────────────────────────
 
-    def save(self, path: str = None) -> str:
+    def save(self, path: str = None, ueberschreiben: bool = False) -> str:
         """
         Speichert das Wallet verschlüsselt auf der Festplatte.
 
         Args:
             path: Dateipfad (default: letzter Pfad oder "wallet.dat")
+            ueberschreiben: auch eine fremde vorhandene Datei ersetzen
 
         Returns:
             Gespeicherter Dateipfad
+
+        Raises:
+            FileExistsError: Ziel existiert und gehört nicht zu diesem Wallet
         """
         if not self._mnemonic or not self._password:
             raise RuntimeError("Wallet nicht initialisiert oder kein Passwort gesetzt")
 
         filepath = Path(path) if path else (self._wallet_path or Path("wallet.dat"))
-
-        # Mnemonic verschlüsseln
-        encrypted = _encrypt(self._mnemonic.encode("utf-8"), self._password)
 
         # Nicht-sensibler Adress-Fingerprint (erste DOI-Empfangsadresse).
         # Erlaubt beim Laden die Erkennung einer falschen/fehlenden
@@ -373,6 +395,22 @@ class WalletManager:
                 fingerprint = self.doi.seed_manager.get_receive_address(0)
             except Exception as e:
                 logger.warning(f"Adress-Fingerprint konnte nicht abgeleitet werden: {e}")
+
+        # Ein anderes Wallet nie ersetzen, auch nicht, wenn die Datei inzwischen
+        # ausgetauscht wurde. Eine leere Datei hat nichts zu verlieren.
+        if not ueberschreiben and filepath.exists() and filepath.stat().st_size:
+            try:
+                vorhanden = json.loads(filepath.read_text(encoding="utf-8")).get("address_fingerprint")
+            except (OSError, ValueError, AttributeError):
+                vorhanden = None
+            if (not (self.is_saved and os.path.samefile(filepath, self._wallet_path))
+                    or (vorhanden and fingerprint and vorhanden != fingerprint)):
+                raise FileExistsError(
+                    f"{filepath} gibt es schon und gehört nicht zu diesem Wallet. "
+                    "Bitte einen anderen Namen wählen.")
+
+        # Mnemonic verschlüsseln
+        encrypted = _encrypt(self._mnemonic.encode("utf-8"), self._password)
 
         # Wallet-Datei zusammenbauen
         wallet_data = {
@@ -437,13 +475,20 @@ class WalletManager:
         if not filepath.exists():
             raise FileNotFoundError(f"Wallet-Datei nicht gefunden: {filepath}")
 
-        with open(filepath, "r") as f:
-            wallet_data = json.load(f)
+        try:
+            wallet_data = json.loads(filepath.read_bytes())
+        except ValueError:
+            wallet_data = None
+        if not isinstance(wallet_data, dict):
+            raise ValueError("Die Wallet-Datei ist beschädigt")
 
         # Version prüfen
         version = wallet_data.get("version", 0)
         if version != WALLET_FILE_VERSION:
             raise ValueError(f"Inkompatible Wallet-Version: {version} (erwartet: {WALLET_FILE_VERSION})")
+
+        if not all(isinstance(wallet_data.get(f), str) for f in ("salt", "nonce", "encrypted_seed", "tag")):
+            raise ValueError("Die Wallet-Datei ist beschädigt")
 
         # KDF-Parameter aus der Datei validieren (Obergrenzen gegen DoS,
         # siehe _sanitize_kdf_params) – VOR dem Entschlüsseln, damit
@@ -492,15 +537,14 @@ class WalletManager:
         # State-Datei lesen, falls vorhanden, und in DOI-Wallet einspielen.
         # Bei Fehlern oder fehlender Datei: kein Problem, beim nächsten
         # connect() läuft die Discovery und schreibt die State-Datei neu.
+        # Ohne lesbaren Stand (Neuinstallation, verlorene oder beschaedigte
+        # .state.json) bleibt die Tiefensuche ausstehend, siehe nachsuche().
         try:
             state = self._load_state_file()
-            if state and self.doi:
+            if state:
                 self.doi.set_state(state.get("doi", {}))
-            elif self.doi:
-                # v0.9.9: ohne State-Datei (Neuinstallation, verlorene
-                # .state.json) laeuft die erste Discovery als Tiefensuche.
-                self.doi._deep_scan_pending = True
         except Exception as e:
+            self.doi._deep_scan_done = False
             logger.warning(f"State-Datei konnte nicht gelesen werden: {e}")
 
         logger.info(f"Wallet geladen: {filepath}")
@@ -526,22 +570,21 @@ class WalletManager:
 
         # Wallet neu speichern wenn bereits gespeichert
         if self._wallet_path:
-            self.save()
+            try:
+                self.save()
+            except BaseException:
+                self._password = old_password  # die Datei traegt noch das alte
+                raise
 
         logger.info("Passwort geändert")
         return True
 
     def verify_password(self, password: str) -> bool:
         """
-        Prüft ein Passwort gegen das geladene Wallet, ohne Geheimnisse
-        preiszugeben.
+        Prüft ein Passwort gegen das geöffnete Wallet.
 
-        Bevorzugt wird der Schlüssel mit Salt/KDF-Parametern aus der
-        gespeicherten Wallet-Datei neu abgeleitet und eine Entschlüsselung
-        versucht (scrypt-Kosten sind hier akzeptabel). Ist das Wallet noch
-        nicht gespeichert (direkt nach create()/restore()), wird das
-        Passwort zeitkonstant (hmac.compare_digest) mit dem im Speicher
-        gehaltenen Passwort verglichen.
+        Die Datei auf der Platte zählt bewusst nicht: Sie kann inzwischen gegen
+        ein Wallet mit anderem Passwort ausgetauscht worden sein.
 
         Args:
             password: Zu prüfendes Passwort
@@ -550,27 +593,7 @@ class WalletManager:
             True wenn das Passwort korrekt ist, sonst False
             (auch wenn kein Wallet geladen ist)
         """
-        if not isinstance(password, str):
-            return False
-
-        # Bevorzugt: gegen die gespeicherte Wallet-Datei prüfen
-        if self._wallet_path and self._wallet_path.exists():
-            try:
-                with open(self._wallet_path, "r") as f:
-                    wallet_data = json.load(f)
-                enc = {
-                    "salt": wallet_data["salt"],
-                    "nonce": wallet_data["nonce"],
-                    "ciphertext": wallet_data["encrypted_seed"],
-                    "tag": wallet_data["tag"],
-                }
-                _decrypt(enc, password, wallet_data.get("kdf_params"))
-                return True
-            except Exception:
-                return False
-
-        # Fallback: Wallet existiert nur im Speicher (vor dem ersten save())
-        if self._password is None:
+        if not isinstance(password, str) or self._password is None:
             return False
         return hmac.compare_digest(
             password.encode("utf-8"), self._password.encode("utf-8")
@@ -726,7 +749,43 @@ class WalletManager:
     # Senden
     # ──────────────────────────────────────────
 
-    def send(self, chain: str, to_address: str, amount: float, **kwargs) -> dict:
+    def versand_vorbereiten(self, chain: str, to_address: str, amount: float) -> dict:
+        """
+        Gebühr und Hinweise vor dem Senden. Signiert und sendet nichts.
+
+        Returns:
+            {"gebuehr": float, "waehrung": str, "geschaetzt": bool, "hoch": bool,
+             "hoechstens": float, "hinweise": [str, ...]}
+            "hoechstens" gehoert als max_gebuehr an send().
+
+        Raises:
+            ValueError: gesperrter Empfänger oder zu wenig Guthaben
+            VersandUnklar: dieselbe Sendung ist noch ungeklärt
+        """
+        symbol = "wDOI" if chain.upper() == "WDOI" else chain.upper()
+        if symbol not in SUPPORTED_CHAINS:
+            raise ValueError(f"Unbekannte Chain: {chain} (unterstützt: {SUPPORTED_CHAINS})")
+        wallet = {"DOI": self.doi, "TRX": self.tron, "USDT": self.tron}.get(symbol, self.eth)
+        if not wallet:
+            raise RuntimeError(f"{symbol}-Wallet nicht initialisiert")
+        v = (wallet.versand_vorbereiten(to_address, amount) if symbol == "DOI"
+             else wallet.versand_vorbereiten(symbol, to_address, amount))
+        # Eine geschätzte Gebühr darf bis zum Senden noch steigen. Bei Tron reicht
+        # das Doppelte von wenig oder nichts nicht, wenn das Tageskontingent ausgeht.
+        v["hoechstens"] = max(v["gebuehr"] * 2 if v["geschaetzt"] else v["gebuehr"],
+                              {"TRX": 1.5, "USDT": tron_wallet.USDT_RESERVE_TRX}.get(symbol, 0))
+        return v
+
+    def erneut_uebertragen(self, chain: str, tx_id: str) -> str:
+        """
+        Überträgt eine ungeklärte ETH-, wDOI-, TRX- oder USDT-Sendung unverändert
+        noch einmal. Dieselbe signierte Transaktion kann nur einmal gelten.
+        """
+        wallet = self.tron if chain.upper() in ("TRX", "USDT") else self.eth
+        return wallet.erneut_uebertragen(tx_id)
+
+    def send(self, chain: str, to_address: str, amount: float,
+             max_gebuehr: float = None, **kwargs) -> dict:
         """
         Sendet Coins/Token an eine Adresse.
 
@@ -734,6 +793,7 @@ class WalletManager:
             chain: "DOI", "TRX" oder "USDT"
             to_address: Empfänger-Adresse
             amount: Betrag
+            max_gebuehr: Höchstens diese Gebühr in DOI, ETH oder TRX, sonst ValueError
             **kwargs: Chain-spezifische Parameter
                 - DOI: fee_rate (Sat/Byte)
                 - USDT: fee_limit_trx (max TRX für Gas)
@@ -747,12 +807,16 @@ class WalletManager:
             if not self.doi:
                 raise RuntimeError("DOI-Wallet nicht initialisiert")
             fee_rate = kwargs.get("fee_rate", FEE_PER_BYTE)
-            result = self.doi.send(to_address, amount, fee_per_byte=fee_rate)
-            # Indizes nach Send persistieren (Best Effort).
             try:
-                self.save_state()
-            except Exception as e:
-                logger.warning(f"State-Persistenz nach DOI-Send fehlgeschlagen: {e}")
+                result = self.doi.send(to_address, amount, fee_per_byte=fee_rate,
+                                       max_gebuehr=max_gebuehr)
+            finally:
+                # Indizes persistieren (Best Effort), auch bei VersandUnklar: Die
+                # Wechseladresse kann dann schon benutzt sein.
+                try:
+                    self.save_state()
+                except Exception as e:
+                    logger.warning(f"State-Persistenz nach DOI-Send fehlgeschlagen: {e}")
             # Ablehnung durch das Netz darf nicht wie ein Erfolg aussehen
             if result.get("status") == "error":
                 raise RuntimeError(result["message"])
@@ -761,24 +825,25 @@ class WalletManager:
         elif chain == "TRX":
             if not self.tron:
                 raise RuntimeError("Tron-Wallet nicht initialisiert")
-            return self.tron.send_trx(to_address, amount)
+            return self.tron.send_trx(to_address, amount, max_gebuehr=max_gebuehr)
 
         elif chain == "USDT":
             if not self.tron:
                 raise RuntimeError("Tron-Wallet nicht initialisiert")
             fee_limit = kwargs.get("fee_limit_trx", 100.0)
-            return self.tron.send_usdt(to_address, amount, fee_limit_trx=fee_limit)
+            return self.tron.send_usdt(to_address, amount, fee_limit_trx=fee_limit,
+                                       max_gebuehr=max_gebuehr)
 
         elif chain == "ETH":
             if not self.eth:
                 raise RuntimeError("ETH-Wallet nicht initialisiert")
-            tx_hash = self.eth.send_eth(to_address, amount)
+            tx_hash = self.eth.send_eth(to_address, amount, max_gebuehr=max_gebuehr)
             return {"txid": tx_hash, "explorer": self.eth.get_explorer_url(tx_hash)}
 
         elif chain == "WDOI":
             if not self.eth:
                 raise RuntimeError("ETH-Wallet nicht initialisiert")
-            tx_hash = self.eth.send_wdoi(to_address, amount)
+            tx_hash = self.eth.send_wdoi(to_address, amount, max_gebuehr=max_gebuehr)
             return {"txid": tx_hash, "explorer": self.eth.get_explorer_url(tx_hash)}
 
         else:
@@ -874,6 +939,23 @@ class WalletManager:
             logger.warning(f"State-Datei nach Tiefensuche nicht geschrieben: {e}")
         return diag
 
+    def nachsuche(self) -> bool:
+        """
+        Holt eine ausstehende Tiefensuche oder abgebrochene Adresssuche nach und
+        speichert den Stand. Blockierend, gehört in den Hintergrund.
+
+        Returns:
+            True, wenn dabei Neues gefunden wurde
+        """
+        if not self.doi:
+            return False
+        gefunden = self.doi.nachsuche()
+        try:
+            self.save_state()
+        except Exception as e:
+            logger.warning(f"State-Datei nach Nachsuche nicht geschrieben: {e}")
+        return gefunden
+
     def check_connections(self) -> dict:
         """
         Prüft die Verbindung zu allen Netzwerken.
@@ -942,30 +1024,28 @@ class WalletManager:
         kann aber auch manuell ausgelöst werden, z.B. aus einem
         Diagnose-Button im GUI.
         """
-        state_path = self._state_path
-        if not state_path:
+        state_path, doi = self._state_path, self.doi
+        # Ohne DOI-Wallet (inzwischen geschlossen) bliebe ein leerer Stand zurueck
+        if not state_path or not doi:
             return None
 
-        payload: dict = {
-            "version": 1,
-            "wallet": self._wallet_path.name if self._wallet_path else None,
-            "updated": datetime.now(timezone.utc).isoformat(),
-        }
-        if self.doi:
-            try:
-                payload["doi"] = self.doi.get_state()
-            except Exception as e:
-                logger.warning(f"DoiWallet.get_state() fehlgeschlagen: {e}")
+        with self._state_lock:
+            payload = {
+                "version": 1,
+                "wallet": state_path.name[:-len(STATE_FILE_SUFFIX)],
+                "updated": datetime.now(timezone.utc).isoformat(),
+                "doi": doi.get_state(),
+            }
 
-        # Atomar schreiben, mit restriktiven Dateirechten (0o600).
-        # Unter Windows ist der Modus weitgehend wirkungslos – unkritisch.
-        tmp = state_path.with_suffix(state_path.suffix + ".tmp")
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump(payload, f, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        tmp.replace(state_path)
+            # Atomar schreiben, mit restriktiven Dateirechten (0o600).
+            # Unter Windows ist der Modus weitgehend wirkungslos – unkritisch.
+            tmp = state_path.with_suffix(state_path.suffix + ".tmp")
+            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(payload, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            tmp.replace(state_path)
         return str(state_path)
 
     def _load_state_file(self) -> Optional[dict]:

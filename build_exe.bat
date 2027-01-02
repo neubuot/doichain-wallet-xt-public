@@ -15,7 +15,7 @@ echo  [1/5] Python pruefen...
 python --version >nul 2>&1
 if errorlevel 1 (
     echo  [FEHLER] Python nicht gefunden!
-    echo  Bitte Python 3.10+ installieren: https://python.org
+    echo  Bitte Python 3.14 (64 Bit) installieren: https://python.org
     pause
     exit /b 1
 )
@@ -23,24 +23,17 @@ python --version
 
 REM -- Schritt 2: Venv --
 echo  [2/5] Virtuelle Umgebung...
-if not exist "venv" (
+if not exist "venv\Scripts\python.exe" (
     echo  Erstelle neues venv...
     python -m venv venv
+    if errorlevel 1 goto :pipfehler
 )
-call venv\Scripts\activate.bat
+set "VPY=venv\Scripts\python.exe"
 
-REM -- Schritt 3: Abhaengigkeiten --
+REM -- Schritt 3: Abhaengigkeiten, genau die geprueften Versionen --
 echo  [3/5] Abhaengigkeiten installieren...
-pip install --upgrade pip -q 2>nul
-if exist "requirements.txt" (
-    pip install -r requirements.txt -q
-) else (
-    pip install customtkinter Pillow qrcode -q
-    pip install ecdsa mnemonic pycryptodome -q
-    pip install web3 eth-account bip-utils -q
-    pip install requests pyyaml certifi -q
-)
-pip install pyinstaller -q
+"%VPY%" -m pip install --require-hashes --only-binary :all: -r requirements-lock.txt -q
+if errorlevel 1 goto :pipfehler
 
 REM -- Schritt 4: Bereinigen --
 echo  [4/5] Cache bereinigen...
@@ -58,7 +51,8 @@ if exist "dist\DOI-Wallet-iX.exe" (
 REM -- Schritt 5: Build --
 echo  [5/5] EXE erstellen (2-5 Minuten)...
 echo.
-pyinstaller wallet_gui.spec --clean --noconfirm
+"%VPY%" -m PyInstaller wallet_gui.spec --clean --noconfirm
+if errorlevel 1 goto :baufehler
 
 echo.
 if exist "dist\DOI-Wallet-iX.exe" (
@@ -76,13 +70,20 @@ if exist "dist\DOI-Wallet-iX.exe" (
     )
     echo  ============================================
 ) else (
-    echo  ============================================
-    echo   FEHLER: Build fehlgeschlagen!
-    echo  ============================================
-    echo.
-    echo   Visual C++ Build Tools noetig?
-    echo   https://visualstudio.microsoft.com/visual-cpp-build-tools/
+    goto :baufehler
 )
 
 echo.
 pause
+exit /b 0
+
+:pipfehler
+echo  [FEHLER] Die Bibliotheken lassen sich nicht installieren.
+echo  Gebraucht werden Python 3.14 (64 Bit) und eine Internetverbindung.
+pause
+exit /b 1
+
+:baufehler
+echo  [FEHLER] Build fehlgeschlagen, siehe Meldungen oben.
+pause
+exit /b 1

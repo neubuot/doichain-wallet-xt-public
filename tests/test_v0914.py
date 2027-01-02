@@ -75,22 +75,23 @@ class TestEigeneSendung(unittest.TestCase):
         self.assertEqual([(t["hash"], t["timestamp"]) for t in txs], [(H, 1700000000)])
         abruf.assert_not_called()
 
-    def test_fehlgeschlagene_sendung_verschwindet(self):
-        self.assertEqual(self._laden(beleg={"status": 0, "blockNumber": 77})[0], [])
-        self.assertEqual(self._laden()[0], [])
+    def test_fehlgeschlagene_sendung_bleibt_mit_hinweis(self):
+        for beleg in ({"status": 0, "blockNumber": 77}, None):
+            (tx,), _ = self._laden(beleg=beleg)
+            self.assertEqual((tx["fehlschlag"], tx["value"]), ("Fehlgeschlagen, nichts übertragen", 10.0))
 
     def test_nur_eigene_waehrung_und_adresse(self):
         self.assertEqual(self._laden(laden="get_eth_history")[0], [])
         self.assertEqual(self._laden(address=OTHER)[0], [])
 
-    def test_ersetzte_sendung_verschwindet_erst_nach_wartezeit(self):
+    def test_ersetzte_sendung_erst_nach_wartezeit(self):
         self.nummer = 6
-        self.assertEqual(len(self._laden()[0]), 1)
+        self.assertNotIn("fehlschlag", self._laden()[0][0])
         self.eth._versendet[0]["timestamp"] -= 301
         self.nummer = 5
-        self.assertEqual(len(self._laden()[0]), 1)  # wartet nur lange
+        self.assertNotIn("fehlschlag", self._laden()[0][0])  # wartet nur lange
         self.nummer = 6
-        self.assertEqual(self._laden()[0], [])
+        self.assertEqual(self._laden()[0][0]["fehlschlag"], "Ersetzt, nichts übertragen")
 
     def test_stummer_knoten_haelt_die_liste_nicht_auf(self):
         self.eth._versand_merken("wDOI", "0x" + "cd" * 32, OTHER, 1.0, 6)

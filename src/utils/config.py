@@ -1,13 +1,175 @@
 """
-Konfiguration laden und validieren.
+Konfiguration laden, speichern und validieren.
+
+Das XT-API-Secret liegt unter Windows mit DPAPI verschluesselt in der Datei
+("dpapi:<base64>"). Lesen kann es nur derselbe Windows-Benutzer auf diesem PC.
 """
 
+import base64
 import logging
 import os
 import yaml
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+DPAPI = "dpapi:"
+
+
+class KonfigFehler(Exception):
+    """Die Konfigurationsdatei ist vorhanden, aber nicht lesbar oder nicht schreibbar."""
+
+
+def _dpapi(daten: bytes, funktion: str) -> bytes:
+    """Ruft CryptProtectData oder CryptUnprotectData auf. OSError, wenn es nicht geht."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("laenge", wintypes.DWORD), ("zeiger", ctypes.c_void_p)]
+
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32")
+    aufruf = getattr(crypt32, funktion)
+    aufruf.argtypes = [ctypes.POINTER(Blob)] + [ctypes.c_void_p] * 4 + [
+        wintypes.DWORD, ctypes.POINTER(Blob)]
+    aufruf.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    puffer = ctypes.create_string_buffer(daten, len(daten))
+    ein, aus = Blob(len(daten), ctypes.addressof(puffer)), Blob()
+    # 1 = CRYPTPROTECT_UI_FORBIDDEN: nie ein Fenster zeigen
+    if not aufruf(ctypes.byref(ein), None, None, None, None, 1, ctypes.byref(aus)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return ctypes.string_at(aus.zeiger, aus.laenge)
+    finally:
+        kernel32.LocalFree(aus.zeiger)
+
+
+def _verschluesselt(wert) -> bool:
+    return isinstance(wert, str) and wert.startswith(DPAPI)
+
+
+def _entschluesseln(wert: str):
+    """Klartext zu "dpapi:<base64>" oder None (anderer PC, anderer Benutzer, beschaedigt)."""
+    if os.name != "nt":
+        return None
+    try:
+        return _dpapi(base64.b64decode(wert[len(DPAPI):], validate=True),
+                      "CryptUnprotectData").decode("utf-8")
+    except (OSError, ValueError):
+        return None
+
+
+def _roh_lesen(pfad: Path) -> dict:
+    """Inhalt der Datei, das Secret noch wie gespeichert. Fehlende Datei: {}."""
+    try:
+        daten = pfad.read_bytes()
+    except FileNotFoundError:
+        return {}
+    except OSError as e:
+        raise KonfigFehler(f"{pfad} ist nicht lesbar: {e.strerror or e}") from None
+    try:
+        try:
+            inhalt = daten.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            # Bis 0.9.14 galt die Windows-Kodierung, solche Dateien gibt es noch
+            inhalt = daten.decode("cp1252")
+        config = yaml.safe_load(inhalt)
+    except (ValueError, yaml.YAMLError, RecursionError) as e:
+        # Ohne den Originaltext: Er zitiert die Zeile, darin kann ein Schluessel stehen
+        stelle = getattr(e, "problem_mark", None)
+        raise KonfigFehler(f"{pfad} ist nicht lesbar, Fehler"
+                           + (f" bei Zeile {stelle.line + 1}" if stelle else " im Aufbau")) from None
+    if config is None:
+        return {}
+    if not isinstance(config, dict):
+        raise KonfigFehler(f"{pfad} ist nicht lesbar, es fehlen die Abschnitte (zum Beispiel xt_com:)")
+    config = {name: {} if wert is None else wert for name, wert in config.items()}
+    for name in ("general", "safety", "tron", "xt_com"):
+        if not isinstance(config.get(name, {}), dict):
+            raise KonfigFehler(f"{pfad} ist nicht lesbar, Fehler im Abschnitt {name}")
+    return config
+
+
+def lese_datei(pfad) -> dict:
+    """
+    Liest eine config.yaml, das XT-Secret im Klartext.
+
+    Laesst es sich nicht entschluesseln (anderer PC), ist es "" und
+    config["_hinweise"] nennt den Grund.
+
+    Raises:
+        KonfigFehler: Datei vorhanden, aber unlesbar
+    """
+    config = _roh_lesen(Path(pfad))
+    xt = config.get("xt_com", {})
+    if _verschluesselt(xt.get("api_secret")):
+        klartext = _entschluesseln(xt["api_secret"])
+        xt["api_secret"] = klartext or ""
+        if klartext is None:
+            config["_hinweise"] = [
+                "Das XT.com API-Secret lässt sich auf diesem PC oder mit diesem "
+                "Windows-Benutzer nicht entschlüsseln. Bitte neu eintragen."]
+    return config
+
+
+def schreibe_datei(pfad, cfg: dict):
+    """
+    Schreibt die Abschnitte aus cfg, alle anderen in der Datei bleiben erhalten.
+
+    Ein gespeichertes Secret, das sich hier nicht entschluesseln laesst, bleibt
+    stehen, bis ein neues kommt (None loescht es). schreibe_datei(pfad, {})
+    verschluesselt ein Secret, das noch im Klartext dort steht.
+
+    Raises:
+        KonfigFehler: vorhandene Datei unlesbar (sie bleibt unveraendert) oder
+                      Schreiben gescheitert
+    """
+    pfad = Path(pfad)
+    alt = _roh_lesen(pfad)
+    neu = {**alt, **{k: v for k, v in cfg.items() if not str(k).startswith("_")}}
+
+    xt = dict(neu.get("xt_com") or {})
+    gespeichert = alt.get("xt_com", {}).get("api_secret")
+    if xt.get("api_secret", "") == "" and _verschluesselt(gespeichert) \
+            and _entschluesseln(gespeichert) is None:
+        xt["api_secret"] = gespeichert
+    secret = xt.get("api_secret")
+    tmp = pfad.with_name(pfad.name + ".tmp")
+    try:
+        if secret and os.name == "nt" and not _verschluesselt(secret):
+            xt["api_secret"] = DPAPI + base64.b64encode(
+                _dpapi(str(secret).encode("utf-8"), "CryptProtectData")).decode()
+        if xt:
+            neu["xt_com"] = xt
+        inhalt = yaml.safe_dump(neu, default_flow_style=False)
+
+        pfad.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(inhalt)
+            f.flush()
+            os.fsync(f.fileno())
+        tmp.replace(pfad)
+    except (OSError, yaml.YAMLError) as e:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        grund = getattr(e, "strerror", None) or type(e).__name__
+        raise KonfigFehler(f"{pfad} konnte nicht geschrieben werden: {grund}") from None
+
+
+def geheimnis_lesbar(pfad) -> bool:
+    """Steht das XT-Secret noch im Klartext in der Datei?"""
+    try:
+        secret = _roh_lesen(Path(pfad)).get("xt_com", {}).get("api_secret")
+    except KonfigFehler:
+        return False
+    return bool(secret) and secret != "DEIN_XT_API_SECRET" and not _verschluesselt(secret)
 
 
 def load_config(config_path: str = None) -> dict:
@@ -25,6 +187,10 @@ def load_config(config_path: str = None) -> dict:
 
     Returns:
         dict mit Konfigurationswerten
+
+    Raises:
+        FileNotFoundError: keine config.yaml vorhanden
+        KonfigFehler: config.yaml vorhanden, aber unlesbar
     """
     if config_path is None:
         # Projektroot ermitteln (2 Ebenen über src/utils/)
@@ -42,13 +208,7 @@ def load_config(config_path: str = None) -> dict:
 
     _warn_if_world_readable(config_path)
 
-    with open(config_path, "r") as f:
-        config = yaml.safe_load(f)
-
-    # Leere Datei → safe_load() liefert None statt dict
-    config = config or {}
-
-    return _apply_env_overrides(config)
+    return _apply_env_overrides(lese_datei(config_path))
 
 
 def _warn_if_world_readable(config_path: Path):
