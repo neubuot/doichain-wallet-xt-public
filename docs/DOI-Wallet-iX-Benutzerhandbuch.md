@@ -1,6 +1,6 @@
 # DOI-Wallet-iX – Benutzerhandbuch
 
-**Version 0.9.13 (Beta)**
+**Version 0.9.14 (Beta)**
 
 Multi-Chain Desktop Wallet für DOI, TRX, USDT, ETH und wDOI mit XT.com
 Börsenanbindung, bis zu 10 Wallets, Transaktions-Notizen, Tageslimit und
@@ -230,6 +230,12 @@ Liste. Die vollständige Historie liefert der Export (Abschnitt 8.4).
 Jede Zeile zeigt den Stand: „Wartet auf Bestätigung" (gelb), die Zahl der
 Bestätigungen oder „Bestätigt". Wartende Transaktionen stehen oben.
 
+Eine noch wartende ETH- oder wDOI-Sendung fehlt nach einem Neustart des Wallets,
+bis sie bestätigt ist.
+
+Eine Überweisung nie ein zweites Mal senden, nur weil sie in der Liste fehlt.
+Prüfen Sie zuerst die Transaktions-ID in einem Block-Explorer.
+
 ### 8.2 Einzelheiten und Notizen
 
 Ein Klick auf eine Transaktion zeigt Betrag, Zeit, Adressen, Block und die
@@ -386,6 +392,21 @@ durch echte Entschlüsselung der Wallet-Datei verifiziert (seit v0.9.7).
 ---
 
 ## 13. Changelog
+
+### v0.9.14 – Neue wDOI- und ETH-Buchungen erscheinen sofort
+
+- **FIX Transaktionsliste (wichtig):** Neue wDOI- und ETH-Buchungen fehlten lange
+  in der Liste, auch nach dem Neuladen. Der Abfragedienst lieferte eine
+  zwischengespeicherte, veraltete Antwort. Betroffen sind v0.9.11 bis v0.9.13,
+  die Überweisungen selbst waren nie betroffen.
+- Eine eigene ETH- oder wDOI-Sendung steht sofort als „Wartet auf Bestätigung" in
+  der Liste, auch bevor sie in einem Block steht. Das gilt, solange das Wallet
+  offen ist: Nach einem Neustart erscheint sie wieder, sobald sie bestätigt ist.
+- **FIX Bestätigungen:** Bei neuen wDOI- und ETH-Buchungen blieb die Zahl der
+  Bestätigungen auf 1 stehen.
+- Die Transaktions-ID von ETH- und wDOI-Sendungen wird vollständig mit `0x`
+  angezeigt und kopiert.
+- Neue Tests (`tests/test_v0914.py`).
 
 ### v0.9.13 – Neue Oberfläche, deutlich schneller
 

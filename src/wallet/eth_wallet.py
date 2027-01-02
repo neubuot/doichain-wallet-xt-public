@@ -22,6 +22,7 @@ Abhängigkeiten:
 """
 
 import logging
+import time
 from typing import Dict, List, Optional, Tuple
 from decimal import Decimal
 
@@ -33,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 try:
     from web3 import Web3
+    from web3.exceptions import TransactionNotFound
     from web3.middleware import ExtraDataToPOAMiddleware
     from eth_account import Account
     from eth_account.hdaccount import key_from_seed
@@ -115,6 +117,9 @@ class EthWallet:
         self._private_key: Optional[str] = None
         self._all_addresses: List[Dict] = []
         self._connected = False
+        self._versendet: List[Dict] = []  # eigene Sendungen dieser Sitzung
+        self._verworfen = set()  # davon fehlgeschlagen oder ersetzt (Hash)
+        self.letzter_block = 0  # Blockhoehe laut letzter Transaktionsliste
 
     # ──────────────────────────────────────
     # Verbindung
@@ -443,7 +448,8 @@ class EthWallet:
 
         signed = self._w3.eth.account.sign_transaction(tx, self._private_key)
         tx_hash = self._w3.eth.send_raw_transaction(signed.raw_transaction)
-        tx_hex = tx_hash.hex()
+        tx_hex = Web3.to_hex(tx_hash)  # mit 0x, HexBytes.hex() laesst es weg
+        self._versand_merken("ETH", tx_hex, to_addr, wei_to_eth(amount_wei), nonce)
 
         logger.info(f"ETH gesendet: {amount_eth} ETH -> {to_addr}, TX: {tx_hex}")
         return tx_hex
@@ -523,7 +529,8 @@ class EthWallet:
 
         signed = self._w3.eth.account.sign_transaction(tx, self._private_key)
         tx_hash = self._w3.eth.send_raw_transaction(signed.raw_transaction)
-        tx_hex = tx_hash.hex()
+        tx_hex = Web3.to_hex(tx_hash)  # mit 0x, HexBytes.hex() laesst es weg
+        self._versand_merken("wDOI", tx_hex, to_addr, raw_to_wdoi(raw_amount, decimals), nonce)
 
         logger.info(f"wDOI gesendet: {amount} wDOI -> {to_addr}, TX: {tx_hex}")
         return tx_hex
@@ -606,6 +613,11 @@ class EthWallet:
     # ist abgeschaltet, und freie RPC-Knoten liefern Event-Logs nur fuer
     # wenige Bloecke. Der fruehere RPC-Notbehelf lief deshalb minutenlang
     # ergebnislos und hielt die gesamte Transaktionsliste auf.
+    #
+    # Vor Routescan liegt ein Zwischenspeicher (Cloudflare), der dieselbe Anfrage
+    # lange unveraendert beantwortet (gemessen: 49 Minuten, 02.01.2027). Neue
+    # Buchungen fehlten so lange. Kopfzeilen wie "no-cache" wirken nicht, deshalb
+    # bekommt jede Anfrage einen eindeutigen Zusatz ("_").
 
     HISTORY_PAGE_SIZE = 1000
     HISTORY_MAX_PAGES = 10
@@ -628,7 +640,8 @@ class EthWallet:
         items: List[Dict] = []
         for page in range(1, self.HISTORY_MAX_PAGES + 1):
             params = {"module": "account", "action": action, "address": address,
-                      "page": page, "offset": page_size, "sort": "desc", **extra}
+                      "page": page, "offset": page_size, "sort": "desc", **extra,
+                      "_": time.time_ns()}
             try:
                 resp = requests.get(url, params=params, timeout=self.HISTORY_TIMEOUT,
                                     headers={"User-Agent": "DOI-Wallet-iX"})
@@ -641,10 +654,62 @@ class EthWallet:
             if not isinstance(rows, list):
                 raise ConnectionError(f"Ethereum-History nicht abrufbar: {str(rows)[:120]}")
             items.extend(rows)
+            self.letzter_block = max([self.letzter_block] + [
+                int(r.get("blockNumber") or 0) + int(r.get("confirmations") or 0) for r in rows])
             if len(rows) < page_size or (limit is not None and len(items) >= limit):
                 return items if limit is None else items[:limit]
         # Nur bei limit=None erreichbar: Teilliste nicht als vollstaendig ausgeben
         raise ConnectionError(f"Ethereum-History hat mehr als {len(items)} Eintraege")
+
+    # Eigene Sendungen dieser Sitzung: Routescan kennt eine Transaktion erst,
+    # wenn sie in einem Block steht. Bis dahin zeigt sie das Wallet selbst an.
+
+    VERWORFEN_NACH = 300  # Sekunden, vorher gilt eine Sendung nie als ersetzt
+
+    def _versand_merken(self, symbol: str, tx_hash: str, to: str, value: float, nonce: int):
+        self._versendet.append({
+            "hash": tx_hash, "from": self._address, "to": to, "value": value, "nonce": nonce,
+            "symbol": symbol, "timestamp": int(time.time()), "direction": "sent", "block": 0,
+        })
+
+    def _pruef_knoten(self):
+        """Eigene Verbindung: kurz und ohne Wiederholung, sonst haelt ein stummer Knoten die Liste auf."""
+        return Web3(Web3.HTTPProvider(self._rpc_url, request_kwargs={"timeout": 4},
+                                      exception_retry_configuration=None))
+
+    def _versand_pruefen(self, wartend: List[Dict]):
+        """Fragt den Ethereum-Knoten, ob eigene Sendungen schon in einem Block stehen."""
+        try:
+            knoten = self._pruef_knoten().eth
+            for tx in wartend:
+                try:
+                    beleg = knoten.get_transaction_receipt(tx["hash"])
+                except TransactionNotFound:
+                    # Ersetzt: eine spaetere Sendung mit derselben Nummer steht im Block
+                    if (time.time() - tx["timestamp"] > self.VERWORFEN_NACH
+                            and knoten.get_transaction_count(tx["from"], "latest") > tx["nonce"]):
+                        self._verworfen.add(tx["hash"])
+                    continue
+                if beleg["status"] == 1:
+                    tx["block"] = beleg["blockNumber"]
+                else:
+                    logger.warning("Sendung fehlgeschlagen, nichts uebertragen: %s", tx["hash"])
+                    self._verworfen.add(tx["hash"])
+        except Exception as e:  # Knoten nicht erreichbar: beim naechsten Laden wieder
+            logger.debug("Sendungen nicht pruefbar: %s", e)
+
+    def mit_versendeten(self, symbol: str, txs: List[Dict], pruefen: bool = False) -> List[Dict]:
+        """
+        Ergaenzt eigene Sendungen, die in txs noch fehlen.
+
+        pruefen=True fragt fuer wartende Sendungen den Knoten (nicht im Fenster-Thread).
+        """
+        bekannt = {t.get("hash") for t in txs} | self._verworfen
+        fehlend = [t for t in self._versendet if t["symbol"] == symbol and t["hash"] not in bekannt]
+        wartend = [t for t in fehlend if not t["block"]]
+        if pruefen and wartend and self._rpc_url:
+            self._versand_pruefen(wartend)
+        return [dict(t) for t in reversed(fehlend) if t["hash"] not in self._verworfen] + txs
 
     def get_eth_history(self, address: str = None, limit: Optional[int] = 20) -> List[Dict]:
         """
@@ -680,7 +745,7 @@ class EthWallet:
             if from_us and value_wei == 0:
                 entry["note"] = "gas"
             result.append(entry)
-        return result
+        return self.mit_versendeten("ETH", result, True) if addr == self._address else result
 
     def get_wdoi_history(self, address: str = None, limit: Optional[int] = 20) -> List[Dict]:
         """wDOI-Transfers (ERC-20), neueste zuerst. limit=None laedt alles."""
@@ -690,7 +755,7 @@ class EthWallet:
             return []
 
         decimals = self.network.get("wdoi_decimals", 18)
-        return [{
+        result = [{
             "hash": tx.get("hash", ""),
             "from": tx.get("from") or "",
             "to": tx.get("to") or "",
@@ -700,3 +765,4 @@ class EthWallet:
             "direction": "received" if (tx.get("to") or "").lower() == addr.lower() else "sent",
             "block": int(tx.get("blockNumber") or 0),
         } for tx in self._account_history("tokentx", addr, limit, contractaddress=contract)]
+        return self.mit_versendeten("wDOI", result, True) if addr == self._address else result

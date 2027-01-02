@@ -144,7 +144,7 @@ def _ca_bundle_path() -> Optional[str]:
 # ──────────────────────────────────────────────
 
 APP_NAME = "DOI-Wallet-iX"
-APP_VERSION = "0.9.13"
+APP_VERSION = "0.9.14"
 COPYRIGHT = "© 2026 Ottmar Neuburger, WEBanizer AG"
 LICENSE_INFO = "Open Source – MIT License"
 GITHUB_URL = "https://github.com/neubuot/doichain-wallet-xt-public"
@@ -1703,6 +1703,14 @@ class WalletApp(RuhigesFenster, ctk.CTk):
         self._hist_loading = True
         slot_idx = self._active_slot
 
+        # Eigene ETH- und wDOI-Sendungen sofort zeigen, auch bevor ein Block sie enthaelt
+        eth = getattr(self._wallet_slots[slot_idx]["wm"], "eth", None)
+        for waehrung in ("wDOI", "ETH") if eth else ():
+            alt = self._hist_data.get(waehrung.lower(), [])
+            neu = eth.mit_versendeten(waehrung, alt)
+            if len(neu) > len(alt):
+                self._hist_data = {**self._hist_data, waehrung.lower(): neu}
+
         # Vorhandene Eintraege bleiben waehrend des Ladens sichtbar
         self._update_hist_status("Transaktionen werden geladen …")
         self._render_history(keep_scroll=True)
@@ -1873,6 +1881,9 @@ class WalletApp(RuhigesFenster, ctk.CTk):
         if wm.eth:
             _load("wdoi", "wDOI", lambda: wm.eth.get_wdoi_history(limit=limit))
             _load("eth", "ETH", lambda: wm.eth.get_eth_history(limit=limit))
+            # Sonst bliebe die Zahl der Bestaetigungen auf dem Stand vom Oeffnen stehen
+            self._block_heights["eth"] = max(self._block_heights.get("eth", 0),
+                                             getattr(wm.eth, "letzter_block", 0))
 
         data["_incomplete"] = incomplete
         return data
@@ -2259,7 +2270,8 @@ class WalletApp(RuhigesFenster, ctk.CTk):
             if zeile["offen"] and not tx.get("timestamp"):
                 zeile["timestamp"] = int(time.time())
             zeilen.append(zeile)
-        zeilen.sort(key=lambda x: x.get("timestamp") or 0, reverse=True)
+        # Wartende zuerst, dann nach Zeit
+        zeilen.sort(key=lambda x: (x["offen"], x.get("timestamp") or 0), reverse=True)
         self._hist_liste.setzen(zeilen, self._empty_history_text(), halten=keep_scroll)
 
     def _tx_beschreiben(self, tx):
